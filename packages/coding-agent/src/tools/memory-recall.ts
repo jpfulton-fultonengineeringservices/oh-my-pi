@@ -1,7 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt, untilAborted, toError } from "@oh-my-pi/pi-utils";
-import { formatCurrentTime } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import { memvidkbBackend } from "../memvidkb/backend";
@@ -9,6 +8,16 @@ import type { MemoryBackendSearchItem } from "../memory-backend/types";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
+
+/** Format current UTC time for the recall preamble. */
+function formatCurrentTime(now: Date = new Date()): string {
+	const y = now.getUTCFullYear();
+	const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+	const d = String(now.getUTCDate()).padStart(2, "0");
+	const h = String(now.getUTCHours()).padStart(2, "0");
+	const min = String(now.getUTCMinutes()).padStart(2, "0");
+	return `${y}-${m}-${d} ${h}:${min}`;
+}
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
