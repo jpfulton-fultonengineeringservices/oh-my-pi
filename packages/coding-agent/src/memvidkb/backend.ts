@@ -830,7 +830,10 @@ export const memvidkbBackend = {
 			// `config.providers` and refuses before dispatching, so a write never leaves
 			// with a producer the operator did not grant. Absent defers to the service.
 			provider: input.provider,
-			title: input.context === undefined ? undefined : redactMemorySecrets(input.context),
+			// Title from the record's own (scrubbed) first line; the caller's context
+			// rides as a recoverable `context=` tag — never as the title (see above).
+			title: rememberTitle(redactMemorySecrets(content)),
+			tags: rememberTags(input.context),
 		});
 		if (!stored.ok) return saveFailure(stored.error);
 		if (input.importance === undefined) return { backend: "memvidkb", stored: 1, ids: [stored.data.id] };
