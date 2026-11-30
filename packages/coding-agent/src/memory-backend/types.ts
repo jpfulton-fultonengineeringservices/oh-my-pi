@@ -147,6 +147,8 @@ export interface MemoryBackendEditInput {
 	op: "update" | "forget" | "invalidate";
 	/** Memory id from a recall or list result. */
 	id: string;
+	/** Required reason explaining what is being corrected and why. */
+	reason: string;
 	/** Replacement text for `update`. */
 	content?: string;
 	/** Successor id for `invalidate`, when the backend supports soft supersession. */

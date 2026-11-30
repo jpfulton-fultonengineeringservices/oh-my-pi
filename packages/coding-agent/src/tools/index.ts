@@ -68,7 +68,7 @@ import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
 import { MemoryListTool } from "./memory-list";
 import { MemoryRecallTool } from "./memory-recall";
-import { MemoryReflectTool } from "./memory-reflect";
+import { MemorySearchTool } from "./memory-search";
 import { MemoryRetainTool } from "./memory-retain";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
@@ -148,7 +148,7 @@ export * from "./manage-skill";
 export * from "./memory-edit";
 export * from "./memory-list";
 export * from "./memory-recall";
-export * from "./memory-reflect";
+export * from "./memory-search";
 export * from "./memory-retain";
 export * from "./read";
 export * from "./report-tool-issue";
@@ -626,7 +626,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	memory_list: MemoryListTool.createIf,
 	retain: MemoryRetainTool.createIf,
 	recall: MemoryRecallTool.createIf,
-	reflect: MemoryReflectTool.createIf,
+	memory_search: MemorySearchTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
 };

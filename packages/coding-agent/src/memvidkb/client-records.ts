@@ -102,6 +102,7 @@ export async function supersedeRecord(
 		readonly recordId: string;
 		readonly content: string;
 		readonly originActor: string;
+		readonly reason: string;
 		readonly title?: string;
 	},
 	signal?: AbortSignal,
@@ -115,12 +116,14 @@ export async function supersedeRecord(
 	if (!content.ok) return { ok: false, error: content.error };
 	const originActor = requiredText(verb, "originActor", args.originActor);
 	if (!originActor.ok) return { ok: false, error: originActor.error };
+	const reason = requiredText(verb, "reason", args.reason);
+	if (!reason.ok) return { ok: false, error: reason.error };
 	return callJsonParsed(
 		endpoint,
 		{
 			method: "POST",
 			path: recordPath(track.value, recordId.value, "/supersede"),
-			body: { content: content.value, originActor: originActor.value, title: args.title?.trim() || undefined },
+			body: { content: content.value, originActor: originActor.value, reason: reason.value, title: args.title?.trim() || undefined },
 			subject: `supersede of record "${recordId.value}" in track "${track.value}"`,
 			write: true,
 		},

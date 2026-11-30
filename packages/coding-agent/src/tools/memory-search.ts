@@ -1,14 +1,14 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt, untilAborted, toError } from "@oh-my-pi/pi-utils";
-import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
+import memorySearchDescription from "../prompts/tools/memory-search.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import { memvidkbBackend } from "../memvidkb/backend";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
-const memoryReflectSchema = type({
+const memorySearchSchema = type({
 	query: type("string").describe("question to answer"),
 	"context?": type("string").describe("optional context"),
 });
@@ -20,35 +20,36 @@ const memoryReflectSchema = type({
  */
 const REFLECT_SOURCE_LIMIT = 12;
 
-export type MemoryReflectParams = typeof memoryReflectSchema.infer;
+export type MemorySearchParams = typeof memorySearchSchema.infer;
 
-export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> {
-	readonly name = "reflect";
+export class MemorySearchTool implements AgentTool<typeof memorySearchSchema> {
+	readonly name = "memory_search";
 	readonly approval = "read" as const;
-	readonly label = "Reflect";
+	readonly label = "Memory Search";
 	get description(): string {
-		return prompt.render(reflectDescription, {
+		return prompt.render(memorySearchDescription, {
 			toolRefs: sessionMemoryToolRefs(this.session),
 		});
 	}
-	readonly parameters = memoryReflectSchema;
+	readonly parameters = memorySearchSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly summary = "Synthesize an answer from long-term memory";
+	readonly summary = "Search and synthesize from long-term memory";
 
 	constructor(private readonly session: ToolSession) {}
 
-	static createIf(session: ToolSession): MemoryReflectTool | null {
+	static createIf(session: ToolSession): MemorySearchTool | null {
+		if (session.tools.get("memory_search")) return null;
 		const backend = cfgMemoryBackend.get(session.settings);
 		// Hand-literal rather than `isLiveMemoryBackend` on purpose: that helper excludes every
 		// retired id, and `mnemopi` stays mounted and tested here until the retired-backend
 		// refactor removes it. Re-adding `hindsight` to this list is not the fix — the mount pin
 		// in test/memory-tools.test.ts refuses that registration on purpose.
 		if (backend !== "mnemopi" && backend !== "memvidkb") return null;
-		return new MemoryReflectTool(session);
+		return new MemorySearchTool(session);
 	}
 
-	async execute(_id: string, params: MemoryReflectParams, signal?: AbortSignal): Promise<AgentToolResult> {
+	async execute(_id: string, params: MemorySearchParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
 			const backend = cfgMemoryBackend.get(this.session.settings);
 			if (backend === "memvidkb") {
