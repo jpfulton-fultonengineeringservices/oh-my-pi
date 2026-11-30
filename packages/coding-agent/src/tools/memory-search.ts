@@ -39,7 +39,6 @@ export class MemorySearchTool implements AgentTool<typeof memorySearchSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemorySearchTool | null {
-		if (session.tools.get("memory_search")) return null;
 		const backend = cfgMemoryBackend.get(session.settings);
 		// Hand-literal rather than `isLiveMemoryBackend` on purpose: that helper excludes every
 		// retired id, and `mnemopi` stays mounted and tested here until the retired-backend
