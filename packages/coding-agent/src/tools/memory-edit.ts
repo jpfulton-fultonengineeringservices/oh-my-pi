@@ -11,7 +11,9 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 const memoryEditSchema = type({
 	op: type("'update' | 'forget' | 'invalidate'").describe("memory edit operation"),
 	id: type("string").describe("memory id from recall output"),
-	reason: type("string").describe("required reason for the destructive edit; explains what is being corrected and why"),
+	reason: type("string").describe(
+		"required reason for the destructive edit; explains what is being corrected and why",
+	),
 	"content?": type("string").describe("replacement content for update"),
 	"importance?": type("number").describe("replacement importance for update (0–1)"),
 	"replacement_id?": type("string").describe("replacement memory id for invalidate"),

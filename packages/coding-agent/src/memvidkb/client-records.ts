@@ -123,7 +123,12 @@ export async function supersedeRecord(
 		{
 			method: "POST",
 			path: recordPath(track.value, recordId.value, "/supersede"),
-			body: { content: content.value, originActor: originActor.value, reason: reason.value, title: args.title?.trim() || undefined },
+			body: {
+				content: content.value,
+				originActor: originActor.value,
+				reason: reason.value,
+				title: args.title?.trim() || undefined,
+			},
 			subject: `supersede of record "${recordId.value}" in track "${track.value}"`,
 			write: true,
 		},
