@@ -84,7 +84,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	// five tools; `omp --help` has to say so. They stay off only for a session that picks "off".
 	retain: { summary: "Store facts in long-term memory", defaultState: "on" },
 	recall: { summary: "Search long-term memory", defaultState: "on" },
-	reflect: { summary: "Synthesize an answer from long-term memory", defaultState: "on" },
+	memory_search: { summary: "Synthesize an answer from long-term memory", defaultState: "on" },
 	memory_edit: { summary: "Edit or forget long-term memories", defaultState: "on" },
 	memory_list: { summary: "List stored long-term memories without searching", defaultState: "on" },
 	learn: { summary: "Capture reusable lessons in long-term memory", defaultState: "off" },
