@@ -266,6 +266,7 @@ describe("recall renders hit provenance", () => {
 			op: "update",
 			id,
 			content: "Roll the router before the gateway.",
+			reason: "the rollout order is inverted: the router leads, not the gateway",
 			expected_captured_at: RECORD_CAPTURED_AT,
 		});
 		const supersede = requests.find(request => request.path.endsWith("/supersede"));

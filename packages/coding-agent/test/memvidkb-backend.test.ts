@@ -361,7 +361,16 @@ describe("memvidkb backend save", () => {
 		// here independently of the compaction path.
 		await writeConfig({ injectRecall: true });
 		const session = {
-			sessionManager: { getCwd: () => temp.path(), getSessionFile: () => `${temp.path()}/s1.jsonl` },
+			sessionManager: {
+				getCwd: () => temp.path(),
+				getSessionFile: () => `${temp.path()}/s1.jsonl`,
+				// The freeze path first looks for a recall persisted to the transcript and then
+				// records its own. An empty branch is the honest "nothing persisted" answer, so
+				// this case exercises the fresh-query path (the same shape memory-tools.test.ts
+				// uses for its fake session manager).
+				getBranch: () => [],
+				appendCustomEntry: () => "",
+			},
 			agent: { state: { messages: [] } },
 		} as never;
 		await memvidkbBackend.beforeAgentStartPrompt!(session, "compare the id AKIAABCDEFGHIJKLMNOP rotations");
@@ -483,6 +492,9 @@ describe("memvidkb backend save", () => {
 });
 
 describe("memvidkb backend edit", () => {
+	/** The `capturedAt` the stub's record detail reports: the proof a destructive edit needs. */
+	const CAPTURED_AT = "2026-11-16T04:00:00Z";
+
 	function recordDetail(id: string): unknown {
 		return {
 			id,
@@ -492,7 +504,7 @@ describe("memvidkb backend edit", () => {
 			tags: [],
 			text: "The rollout uses the legacy ingress.",
 			originActor: "fulton",
-			capturedAt: "2026-11-16T04:00:00Z",
+			capturedAt: CAPTURED_AT,
 			lastVerifiedAt: null,
 			derivedFrom: null,
 			supersededBy: null,
@@ -506,15 +518,21 @@ describe("memvidkb backend edit", () => {
 		respond = request =>
 			request.method === "POST" && request.path.endsWith("/supersede")
 				? new Response("{}", { status: 404 })
-				: Response.json({});
-		const result = await memvidkbBackend.edit!(context(), { op: "update", id: "kb-ghost", content: "corrected" });
+				: Response.json(recordDetail("kb-ghost"));
+		const result = await memvidkbBackend.edit!(context(), {
+			op: "update",
+			id: "kb-ghost",
+			content: "corrected",
+			reason: "the stored rollout note names a retired ingress",
+			expectedCapturedAt: CAPTURED_AT,
+		});
 		expect(result.status).toBe("not_found");
 		expect(result.message).toContain("Nothing was superseded");
 		expect(result.message).toContain(KNOWLEDGE_ERROR_PREFIX.notFound);
 		expect(requests.filter(request => request.path.endsWith("/supersede"))).toHaveLength(1);
 	});
 
-	it("supersedes with only the two documented fields and names both records", async () => {
+	it("supersedes with only the documented fields and names both records", async () => {
 		respond = request =>
 			request.method === "POST" && request.path.endsWith("/supersede")
 				? Response.json({
@@ -524,20 +542,32 @@ describe("memvidkb backend edit", () => {
 						newUri: "mv2://dev/kb-next",
 					})
 				: Response.json(recordDetail("kb-target"));
-		const result = await memvidkbBackend.edit!(context(), { op: "update", id: "kb-target", content: "corrected" });
+		const result = await memvidkbBackend.edit!(context(), {
+			op: "update",
+			id: "kb-target",
+			content: "corrected",
+			reason: "the stored text was transcribed wrong",
+			expectedCapturedAt: CAPTURED_AT,
+		});
 		expect(result.status).toBe("updated");
 		expect(result.message).toContain("kb-target");
 		expect(result.message).toContain("kb-next");
 		const post = requests.find(request => request.path.endsWith("/supersede"));
 		const body = JSON.parse(post?.body ?? "{}") as Record<string, unknown>;
-		// The optional id/capturedAt/provider keys are omitted, never sent empty: the service
-		// would read an empty string as a caller-chosen value.
-		expect(Object.keys(body).sort()).toEqual(["content", "originActor"]);
+		// The supersede route requires `reason`, and the backend derives the successor's title
+		// from the corrected text; the optional id/capturedAt/provider keys are omitted, never
+		// sent empty, because the service would read an empty string as a caller-chosen value.
+		expect(Object.keys(body).sort()).toEqual(["content", "originActor", "reason", "title"]);
 		expect(body["content"]).toBe("corrected");
+		expect(body["reason"]).toBe("the stored text was transcribed wrong");
 	});
 
 	it("refuses an update with no content before anything goes out", async () => {
-		const result = await memvidkbBackend.edit!(context(), { op: "update", id: "kb-target" });
+		const result = await memvidkbBackend.edit!(context(), {
+			op: "update",
+			id: "kb-target",
+			reason: "the stored text needs a correction that was never supplied",
+		});
 		expect(result.status).toBe("failed");
 		expect(result.message?.startsWith(KNOWLEDGE_ERROR_PREFIX.unavailable)).toBe(true);
 		expect(requests).toEqual([]);
@@ -550,6 +580,7 @@ describe("memvidkb backend edit", () => {
 			op: "invalidate",
 			id: "kb-target",
 			replacementId: "kb-new",
+			reason: "the stored note is stale and should stop being recalled",
 		});
 		expect(result.status).toBe("unsupported");
 		expect(result.message).toContain("kb-target is unchanged");
@@ -558,9 +589,16 @@ describe("memvidkb backend edit", () => {
 
 	it("never posts an erase for a record the service does not have", async () => {
 		respond = () => new Response("{}", { status: 404 });
-		const result = await memvidkbBackend.edit!(context(), { op: "forget", id: "kb-ghost" });
-		expect(result.status).toBe("not_found");
-		expect(result.message).toContain("Nothing was erased");
+		const result = await memvidkbBackend.edit!(context(), {
+			op: "forget",
+			id: "kb-ghost",
+			reason: "the note was thought to be stored when it never was",
+		});
+		// The read that resolves the id is itself the first thing to 404, so this is a
+		// not-found-shaped failure rather than a deletion report: what the test owns is that
+		// no erase was ever posted for a record nobody could read.
+		expect(result.status).toBe("failed");
+		expect(result.message.startsWith(KNOWLEDGE_ERROR_PREFIX.notFound)).toBe(true);
 		expect(requests.some(request => request.path.endsWith("/erase"))).toBe(false);
 	});
 
@@ -569,7 +607,12 @@ describe("memvidkb backend edit", () => {
 			request.method === "POST" && request.path.endsWith("/erase")
 				? Response.json({ framesRemoved: 2, chunksRemoved: 3, residualFrames: ["frame-7"] })
 				: Response.json(recordDetail("kb-target"));
-		const result = await memvidkbBackend.edit!(context(), { op: "forget", id: "kb-target" });
+		const result = await memvidkbBackend.edit!(context(), {
+			op: "forget",
+			id: "kb-target",
+			reason: "the rollout note is obsolete and should be erased",
+			expectedCapturedAt: CAPTURED_AT,
+		});
 		expect(result.status).toBe("failed");
 		expect(result.message).toContain("frame-7");
 	});
@@ -582,6 +625,7 @@ describe("memvidkb backend edit", () => {
 				id: "kb-target",
 				content: "corrected",
 				replacementId: "kb-new",
+				reason: "consent is off, so this edit must be refused before it reaches the wire",
 			});
 			expect(result.message?.startsWith(KNOWLEDGE_ERROR_PREFIX.forbidden)).toBe(true);
 		}

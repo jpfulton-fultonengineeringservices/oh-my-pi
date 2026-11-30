@@ -149,7 +149,11 @@ afterEach(() => {
 
 describe("memvidkb edit read-back precondition", () => {
 	it("refuses to forget a record nobody read, and never reaches the erase route", async () => {
-		const result = await edit({ op: "forget", id: RECORD_ID });
+		const result = await edit({
+			op: "forget",
+			id: RECORD_ID,
+			reason: "the rollout note is obsolete; the erase must still wait for a read-back proof",
+		});
 
 		expect(result.status).toBe("precondition_failed");
 		expect(result.message.startsWith(KNOWLEDGE_ERROR_PREFIX.unavailable)).toBe(true);
@@ -169,6 +173,7 @@ describe("memvidkb edit read-back precondition", () => {
 			op: "update",
 			id: RECORD_ID,
 			content: "Roll the router before the gateway.",
+			reason: "the rollout order is inverted; the rewrite must still wait for a read-back proof",
 		});
 
 		expect(result.status).toBe("precondition_failed");
@@ -183,6 +188,7 @@ describe("memvidkb edit read-back precondition", () => {
 				op,
 				id: RECORD_ID,
 				content: "Roll the router before the gateway.",
+				reason: "the rollout order is inverted, proven against a row that is not this one",
 				expectedCapturedAt: STALE_CAPTURED_AT,
 			});
 			expect(result.status, op).toBe("precondition_failed");
@@ -194,7 +200,12 @@ describe("memvidkb edit read-back precondition", () => {
 	});
 
 	it("refuses a blank proof, which is no proof", async () => {
-		const result = await edit({ op: "forget", id: RECORD_ID, expectedCapturedAt: "   " });
+		const result = await edit({
+			op: "forget",
+			id: RECORD_ID,
+			reason: "the rollout note is obsolete, offered with a blank proof",
+			expectedCapturedAt: "   ",
+		});
 		expect(result.status).toBe("precondition_failed");
 		expect(result.message).toContain(READ_REF);
 		expect(writeRequests()).toEqual([]);
@@ -203,8 +214,17 @@ describe("memvidkb edit read-back precondition", () => {
 	it("hands the caller a refusal that names the read it must perform, through the tool too", async () => {
 		const tool = MemoryEditTool.createIf(makeSession())!;
 		for (const params of [
-			{ op: "forget" as const, id: RECORD_ID },
-			{ op: "update" as const, id: RECORD_ID, content: "Roll the router before the gateway." },
+			{
+				op: "forget" as const,
+				id: RECORD_ID,
+				reason: "the rollout note is obsolete and offered without a read-back proof",
+			},
+			{
+				op: "update" as const,
+				id: RECORD_ID,
+				content: "Roll the router before the gateway.",
+				reason: "the rollout order is inverted and offered without a read-back proof",
+			},
 		]) {
 			requests = [];
 			const result = await tool.execute(`unproven-${params.op}`, params);
@@ -223,7 +243,12 @@ describe("memvidkb edit read-back precondition", () => {
 				? Response.json(detailBody({ id: "rec-99" }))
 				: new Response("ok");
 
-		const result = await edit({ op: "forget", id: RECORD_ID, expectedCapturedAt: CAPTURED_AT });
+		const result = await edit({
+			op: "forget",
+			id: RECORD_ID,
+			reason: "the rollout note is obsolete, though the read comes back as another record",
+			expectedCapturedAt: CAPTURED_AT,
+		});
 
 		expect(result.status).toBe("precondition_failed");
 		expect(result.message.startsWith(KNOWLEDGE_ERROR_PREFIX.forbidden)).toBe(true);
@@ -233,7 +258,12 @@ describe("memvidkb edit read-back precondition", () => {
 	});
 
 	it("forgets with a valid proof, erasing the very uri the read returned", async () => {
-		const result = await edit({ op: "forget", id: RECORD_ID, expectedCapturedAt: CAPTURED_AT });
+		const result = await edit({
+			op: "forget",
+			id: RECORD_ID,
+			reason: "the rollout note is obsolete and should be erased",
+			expectedCapturedAt: CAPTURED_AT,
+		});
 
 		expect(result.status).toBe("forgotten");
 		expect(result.message).toContain("2 frame(s)");
@@ -249,6 +279,7 @@ describe("memvidkb edit read-back precondition", () => {
 			op: "update",
 			id: RECORD_ID,
 			content: "Roll the router before the gateway.",
+			reason: "the rollout order is inverted: the router leads, not the gateway",
 			expectedCapturedAt: CAPTURED_AT,
 		});
 
@@ -263,7 +294,11 @@ describe("memvidkb edit read-back precondition", () => {
 
 	it("keeps an unresolvable id a not-found failure, ordered ahead of the proof gate", async () => {
 		respond = () => new Response("no such record", { status: 404 });
-		const result = await edit({ op: "forget", id: RECORD_ID });
+		const result = await edit({
+			op: "forget",
+			id: RECORD_ID,
+			reason: "erasing a note that turns out never to have been stored",
+		});
 
 		expect(result.status).toBe("failed");
 		expect(result.message.startsWith(KNOWLEDGE_ERROR_PREFIX.notFound)).toBe(true);
@@ -273,9 +308,9 @@ describe("memvidkb edit read-back precondition", () => {
 	it("keeps the consent gate ahead of everything, sending nothing at all", async () => {
 		await writeConfig({ remember: "off" });
 		for (const input of [
-			{ op: "update" as const, id: RECORD_ID, content: "rewritten" },
-			{ op: "forget" as const, id: RECORD_ID },
-			{ op: "invalidate" as const, id: RECORD_ID },
+			{ op: "update" as const, id: RECORD_ID, content: "rewritten", reason: "the stored text is wrong" },
+			{ op: "forget" as const, id: RECORD_ID, reason: "the stored note is obsolete" },
+			{ op: "invalidate" as const, id: RECORD_ID, reason: "the stored note is stale" },
 		]) {
 			const result = await edit(input);
 			expect(result.status, input.op).toBe("unsupported");
@@ -285,7 +320,12 @@ describe("memvidkb edit read-back precondition", () => {
 	});
 
 	it("still reports invalidate as unsupported, with no read and no write", async () => {
-		const result = await edit({ op: "invalidate", id: RECORD_ID, replacementId: "rec-43" });
+		const result = await edit({
+			op: "invalidate",
+			id: RECORD_ID,
+			replacementId: "rec-43",
+			reason: "the stored note is stale and should stop being recalled",
+		});
 		expect(result.status).toBe("unsupported");
 		expect(result.message).toContain("unchanged");
 		expect(requests).toHaveLength(0);

@@ -72,7 +72,13 @@ const ROUTES = [
 		method: "POST",
 		path: "/memories/dev/records/rec-42/supersede",
 		call: () =>
-			supersedeRecord(endpoint(), { track: "dev", recordId: "rec-42", content: "c", originActor: "operator" }),
+			supersedeRecord(endpoint(), {
+				track: "dev",
+				recordId: "rec-42",
+				content: "c",
+				originActor: "operator",
+				reason: "the stored runbook line was wrong",
+			}),
 	},
 	{
 		verb: "erase",
@@ -113,12 +119,14 @@ const FRAME_FIELDS = ["frameId", "documentId", "uri", "score", "textSnippet", "t
 
 /**
  * What the client PUTS ON THE WIRE for a supersede, as distinct from what comes back:
- * `SupersedeRequest` (`src/api/records/dto.rs:58`) is `content?, originActor?, id?, capturedAt?,
- * provider?`, and the record being superseded travels in the PATH (`{record_id}`,
- * `src/lib.rs:165`), never the body — so a body carrying `recordId` would be ignored rather
- * than rejected, which is exactly the drift this row exists to catch.
+ * `SupersedeRequest` (`src/api/records/dto.rs:71-91`) is `content?, originActor?, reason?, id?,
+ * capturedAt?, provider?, title?`; the first three are documented "Required and non-empty"
+ * (`dto.rs:72-80`), so a body that drops `reason` is a client bug, not a server default. The
+ * record being superseded travels in the PATH (`{record_id}`, `src/lib.rs:165`), never the body —
+ * so a body carrying `recordId` would be ignored rather than rejected, which is exactly the
+ * drift this row exists to catch.
  */
-const SUPERSEDE_REQUEST_FIELDS = ["content", "originActor"] as const;
+const SUPERSEDE_REQUEST_FIELDS = ["content", "originActor", "reason"] as const;
 
 /** Canonical spellings `SupersedeResponse` serializes (`src/api/records/dto.rs:191`, built at `src/api/records/write.rs:289-292`). */
 const SUPERSEDE_RESPONSE_FIELDS = ["priorId", "newId", "priorUri", "newUri"] as const;
@@ -346,6 +354,7 @@ describe("memvidkb client wire-contract parity", () => {
 			recordId: "rec-42",
 			content: "Roll the router first.",
 			originActor: "operator",
+			reason: "the router leads the gateway in the rollout order",
 		});
 		expect(swapped.ok).toBe(true);
 		if (!swapped.ok) return;
@@ -417,6 +426,7 @@ describe("memvidkb client wire-contract parity", () => {
 			recordId: "rec-42",
 			content: "Roll the router first.",
 			originActor: "operator",
+			reason: "the rollout order in the stored note is inverted",
 		});
 		const supersedeSent = requests.find(request => request.path.endsWith("/supersede"));
 		expect(supersedeSent?.method).toBe("POST");

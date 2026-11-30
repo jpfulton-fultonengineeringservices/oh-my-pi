@@ -112,7 +112,9 @@ describe("resolveMemoryBackend", () => {
 			await expect(memory.search("anything")).rejects.toThrow(expected);
 			await expect(memory.save("a lesson")).rejects.toThrow(expected);
 			await expect(memory.list()).rejects.toThrow(expected);
-			await expect(memory.edit({ op: "forget", id: "whatever" })).rejects.toThrow(expected);
+			await expect(
+			memory.edit({ op: "forget", id: "whatever", reason: "exercise the retired-backend refusal path" }),
+			).rejects.toThrow(expected);
 		}
 	});
 
@@ -142,7 +144,11 @@ describe("resolveMemoryBackend", () => {
 		expect(listed).toMatchObject({ backend: "off", count: 0, items: [] });
 		expect(listed.message).toContain("not available for the off backend");
 
-		const edited = await memory.edit({ op: "forget", id: "whatever" });
+		const edited = await memory.edit({
+			op: "forget",
+			id: "whatever",
+			reason: "exercise the off-backend refusal path; nothing is expected to be deleted",
+		});
 		expect(edited).toMatchObject({ backend: "off", status: "unsupported" });
 		expect(edited.message).toContain("not available for the off backend");
 

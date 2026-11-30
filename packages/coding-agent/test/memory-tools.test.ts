@@ -40,7 +40,7 @@ import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
 import { MemoryListTool } from "@oh-my-pi/pi-coding-agent/tools/memory-list";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
-import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
+import { MemorySearchTool } from "@oh-my-pi/pi-coding-agent/tools/memory-search";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, logger, TempDir } from "@oh-my-pi/pi-utils";
@@ -170,11 +170,11 @@ describe("Mnemopi tool factories", () => {
 		const localSession = makeSession(Settings.isolated({ "memory.backend": "local", "memories.enabled": false }));
 		expect(MemoryRetainTool.createIf(localSession)).toBeNull();
 		expect(MemoryRecallTool.createIf(localSession)).toBeNull();
-		expect(MemoryReflectTool.createIf(localSession)).toBeNull();
+		expect(MemorySearchTool.createIf(localSession)).toBeNull();
 		expect(MemoryEditTool.createIf(makeSession(offSettings))).toBeNull();
 	});
 
-	it("retain/recall/reflect/edit/list factories return tool instances when memory.backend === memvidkb", async () => {
+	it("retain/recall/memory_search/edit/list factories return tool instances when memory.backend === memvidkb", async () => {
 		// The KB is the backend these verbs were written for, so the gate above is not
 		// "only mnemopi gets tools": a configured KB session gets all five, and `memory_list`
 		// — which has no local equivalent — is offered for the KB and nothing else.
@@ -195,7 +195,7 @@ describe("Mnemopi tool factories", () => {
 			const session = makeSession(Settings.isolated({ "memory.backend": "memvidkb" }));
 			expect(MemoryRetainTool.createIf(session)).toBeInstanceOf(MemoryRetainTool);
 			expect(MemoryRecallTool.createIf(session)).toBeInstanceOf(MemoryRecallTool);
-			expect(MemoryReflectTool.createIf(session)).toBeInstanceOf(MemoryReflectTool);
+			expect(MemorySearchTool.createIf(session)).toBeInstanceOf(MemorySearchTool);
 			expect(MemoryEditTool.createIf(session)).toBeInstanceOf(MemoryEditTool);
 			expect(MemoryListTool.createIf(session)).toBeInstanceOf(MemoryListTool);
 			expect(
@@ -209,19 +209,19 @@ describe("Mnemopi tool factories", () => {
 		}
 	});
 
-	it("retain/recall/reflect/edit factories return tool instances when memory.backend === mnemopi", () => {
+	it("retain/recall/memory_search/edit factories return tool instances when memory.backend === mnemopi", () => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
 		const session = makeSession(settings);
 		expect(MemoryRetainTool.createIf(session)).toBeInstanceOf(MemoryRetainTool);
 		expect(MemoryRecallTool.createIf(session)).toBeInstanceOf(MemoryRecallTool);
-		expect(MemoryReflectTool.createIf(session)).toBeInstanceOf(MemoryReflectTool);
+		expect(MemorySearchTool.createIf(session)).toBeInstanceOf(MemorySearchTool);
 		expect(MemoryEditTool.createIf(session)).toBeInstanceOf(MemoryEditTool);
 	});
 
 	it("names sibling memory tools by their xd:// URL only when they are mounted as devices", () => {
 		const session = makeSession(Settings.isolated({ "memory.backend": "mnemopi" }));
 		const recall = new MemoryRecallTool(session);
-		const reflect = new MemoryReflectTool(session);
+		const reflect = new MemorySearchTool(session);
 		const edit = new MemoryEditTool(session);
 		const tools = new Map<string, Tool>([
 			["recall", recall],
@@ -236,14 +236,16 @@ describe("Mnemopi tool factories", () => {
 		};
 
 		expect(reflect.description).toContain("unlike `xd://recall`, blends them");
-		expect(recall.description).toContain("`reflect`: synthesized answer");
+		// The sibling is named by its post-rename tool name: `reflect` is no longer a key in
+		// MEMORY_BACKEND_TOOL_NAMES, so a prompt citing it would render an empty ref.
+		expect(recall.description).toContain("`memory_search`: synthesized answer");
 		expect(recall.description).toContain("Before any `xd://memory_edit update`");
 		expect(edit.description).toContain("Only ids returned by `xd://recall`.");
 
 		// A mounted device without a summary makes catalog summaries read its description;
 		// rendering refs must not depend on them, or this recurses without bound.
 		Object.assign(recall, { summary: undefined });
-		expect(recall.description).toContain("`reflect`: synthesized answer");
+		expect(recall.description).toContain("`memory_search`: synthesized answer");
 	});
 });
 
@@ -1574,6 +1576,7 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 			id,
 			content: "editor accent color is green",
 			importance: 2,
+			reason: "the stored editor accent colour changed from blue to green",
 		});
 
 		expect((result.content[0] as { text: string }).text).toContain("updated");
@@ -1589,6 +1592,7 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-forget", {
 			op: "forget",
 			id,
+			reason: "the deployment note was temporary and is no longer needed",
 		});
 
 		expect((result.content[0] as { text: string }).text).toContain("deleted");
@@ -1604,6 +1608,7 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-invalidate", {
 			op: "invalidate",
 			id,
+			reason: "the stored api key rotation policy is stale",
 		});
 
 		expect((result.content[0] as { text: string }).text).toContain("invalidated");
@@ -1618,6 +1623,7 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-missing", {
 			op: "forget",
 			id: "missing-memory-id",
+			reason: "attempt to forget an id the backend has never stored",
 		});
 
 		expect(result.details).toEqual({ status: "not_found" });
@@ -1627,7 +1633,13 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 	it("throws when no per-session Mnemopi state is registered", async () => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
 		const tool = MemoryEditTool.createIf(makeSession(settings))!;
-		await expect(tool.execute("call-memory-edit-no-state", { op: "forget", id: "anything" })).rejects.toThrow(
+		await expect(
+			tool.execute("call-memory-edit-no-state", {
+				op: "forget",
+				id: "anything",
+				reason: "attempt to forget a memory with no per-session state registered",
+			}),
+		).rejects.toThrow(
 			/not initialised/i,
 		);
 	});
@@ -1647,7 +1659,7 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 	});
 });
 
-describe("reflect.execute (Mnemopi backend)", () => {
+describe("memory_search.execute (Mnemopi backend)", () => {
 	beforeEach(() => {
 		resetSettingsForTest();
 		registeredMnemopiState = undefined;
@@ -1668,7 +1680,7 @@ describe("reflect.execute (Mnemopi backend)", () => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
 		registerMnemopiState();
 
-		const tool = MemoryReflectTool.createIf(makeSession(settings))!;
+		const tool = MemorySearchTool.createIf(makeSession(settings))!;
 		const result = await tool.execute("call-mnemopi-reflect-empty", {
 			query: "what does the user prefer?",
 		});
@@ -1694,7 +1706,7 @@ describe("reflect.execute (Mnemopi backend)", () => {
 		});
 
 		// Then reflect on them
-		const reflectTool = MemoryReflectTool.createIf(makeSession(settings))!;
+		const reflectTool = MemorySearchTool.createIf(makeSession(settings))!;
 		const result = await reflectTool.execute("call-mnemopi-reflect-query", {
 			query: "what are the user's editor preferences?",
 		});
@@ -1727,7 +1739,7 @@ describe("reflect.execute (Mnemopi backend)", () => {
 		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-reflect-local", {
 			items: [{ content: "project alpha uses turbo for task orchestration" }],
 		});
-		const result = await MemoryReflectTool.createIf(makeSession(settings))!.execute("call-mnemopi-reflect-tagged", {
+		const result = await MemorySearchTool.createIf(makeSession(settings))!.execute("call-mnemopi-reflect-tagged", {
 			query: "what matters for this user working in project alpha?",
 		});
 		const text = (result.content[0] as { text: string }).text;
@@ -1738,7 +1750,7 @@ describe("reflect.execute (Mnemopi backend)", () => {
 
 	it("throws when no per-session Mnemopi state is registered", async () => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
-		const tool = MemoryReflectTool.createIf(makeSession(settings))!;
+		const tool = MemorySearchTool.createIf(makeSession(settings))!;
 		await expect(tool.execute("call-mnemopi-reflect-no-state", { query: "anything" })).rejects.toThrow(
 			/not initialised/i,
 		);
@@ -1795,12 +1807,12 @@ describe("memory.backend retirement", () => {
 			const session = makeSession(Settings.isolated({ "memory.backend": retired }));
 			expect(MemoryRetainTool.createIf(session)).toBeNull();
 			expect(MemoryRecallTool.createIf(session)).toBeNull();
-			expect(MemoryReflectTool.createIf(session)).toBeNull();
+			expect(MemorySearchTool.createIf(session)).toBeNull();
 		}
 		const mnemopiSession = makeSession(Settings.isolated({ "memory.backend": "mnemopi" }));
 		expect(MemoryRetainTool.createIf(mnemopiSession)).toBeInstanceOf(MemoryRetainTool);
 		expect(MemoryRecallTool.createIf(mnemopiSession)).toBeInstanceOf(MemoryRecallTool);
-		expect(MemoryReflectTool.createIf(mnemopiSession)).toBeInstanceOf(MemoryReflectTool);
+		expect(MemorySearchTool.createIf(mnemopiSession)).toBeInstanceOf(MemorySearchTool);
 	});
 
 	it("names the backend when an execute reaches one the tools do not serve", async () => {
@@ -1815,7 +1827,7 @@ describe("memory.backend retirement", () => {
 		await expect(new MemoryRecallTool(session).execute("call-y", { query: "x" })).rejects.toThrow(
 			/no storage path for the hindsight memory backend/,
 		);
-		await expect(new MemoryReflectTool(session).execute("call-z", { query: "x" })).rejects.toThrow(
+		await expect(new MemorySearchTool(session).execute("call-z", { query: "x" })).rejects.toThrow(
 			/no storage path for the hindsight memory backend/,
 		);
 	});
@@ -1824,15 +1836,18 @@ describe("memory.backend retirement", () => {
 		// The behavioural arms above cannot see a stale `import { … } from "../hindsight/…"`:
 		// an unused import keeps every test green while still pulling the retired runtime —
 		// its client, bank provisioning, session state and outbox — into a session that never
-		// selects it. `hindsight/content` is the one survivor: a pure formatter with no client
-		// behind it, whose `formatCurrentTime` stamps both live recall renderings.
+		// selects it. There is no survivor any more: the three live tools import nothing from
+		// `../hindsight/`, each stamping its own preamble with a local `formatCurrentTime`
+		// rather than the retired `hindsight/content` one (which only `mnemopi/state.ts`, itself
+		// retired, still reaches). The per-file list is therefore empty — anything added here
+		// is a regression, not an allowance.
 		const retiredRuntimeModules = ["client", "bank", "state", "config", "outbox"];
 		const survivors: Record<string, string[]> = {
 			"memory-retain.ts": [],
-			"memory-recall.ts": ["content"],
-			"memory-reflect.ts": [],
+			"memory-recall.ts": [],
+			"memory-search.ts": [],
 		};
-		for (const file of ["memory-retain.ts", "memory-recall.ts", "memory-reflect.ts"]) {
+		for (const file of ["memory-retain.ts", "memory-recall.ts", "memory-search.ts"]) {
 			const source = await fs.readFile(path.join(import.meta.dir, "..", "src", "tools", file), "utf8");
 			const imports = [...source.matchAll(/from "\.\.\/hindsight\/([^"]+)"/g)].map(match => match[1] ?? "");
 			expect({ file, retired: imports.filter(module => retiredRuntimeModules.includes(module)) }).toEqual({

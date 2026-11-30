@@ -21,7 +21,7 @@ import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
 import { MemoryListTool } from "@oh-my-pi/pi-coding-agent/tools/memory-list";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
-import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
+import { MemorySearchTool } from "@oh-my-pi/pi-coding-agent/tools/memory-search";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { BUILTIN_TOOL_HELP, BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import { MEMORY_BACKEND_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/memory-backend/tool-names";
@@ -332,6 +332,7 @@ describe("memory_edit verbs", () => {
 			op: "update",
 			id: RECORD_ID,
 			content: "Roll the router before the gateway.",
+			reason: "the rollout order is inverted: the router leads, not the gateway",
 			expected_captured_at: CAPTURED_AT,
 		});
 
@@ -343,17 +344,24 @@ describe("memory_edit verbs", () => {
 		const body = JSON.parse(requests[1]?.body ?? "{}") as Record<string, unknown>;
 		// `title` is a documented SupersedeRequest field now (the server no longer
 		// fabricates the successor's title from the prior); it carries the derived
-		// first line of the corrected text, and no other key rides the wire.
-		expect(Object.keys(body).sort()).toEqual(["content", "originActor", "title"]);
+		// first line of the corrected text, and `reason` is the route's other required field
+		// — no other key rides the wire.
+		expect(Object.keys(body).sort()).toEqual(["content", "originActor", "reason", "title"]);
 		expect(body["content"]).toBe("Roll the router before the gateway.");
 		expect(body["title"]).toBe("Roll the router before the gateway.");
+		expect(body["reason"]).toBe("the rollout order is inverted: the router leads, not the gateway");
 		expect(text(result)).toContain(RECORD_ID);
 		expect(text(result)).toContain("rec-43");
 	});
 
 	it("resolves the id to its uri before erasing, so a delete cannot address the wrong row", async () => {
 		const tool = MemoryEditTool.createIf(makeSession(memvidkbSettings()))!;
-		await tool.execute("edit-forget", { op: "forget", id: RECORD_ID, expected_captured_at: CAPTURED_AT });
+		await tool.execute("edit-forget", {
+			op: "forget",
+			id: RECORD_ID,
+			reason: "the rollout note is obsolete and should be erased",
+			expected_captured_at: CAPTURED_AT,
+		});
 
 		expect(requests.map(request => `${request.method} ${request.path}`)).toEqual([
 			`GET /memories/dev/records/${RECORD_ID}`,
@@ -370,7 +378,11 @@ describe("memory_edit verbs", () => {
 				? new Response("no such record", { status: 404 })
 				: new Response("ok");
 		const tool = MemoryEditTool.createIf(makeSession(memvidkbSettings()))!;
-		const result = await tool.execute("edit-forget-missing", { op: "forget", id: RECORD_ID });
+		const result = await tool.execute("edit-forget-missing", {
+			op: "forget",
+			id: RECORD_ID,
+			reason: "erasing a note the service has never stored",
+		});
 		expect(editDetails(result).status).toBe("failed");
 		expect(editDetails(result).message.startsWith(KNOWLEDGE_ERROR_PREFIX.notFound)).toBe(true);
 		expect(requests.filter(request => request.path.endsWith("/erase"))).toHaveLength(0);
@@ -378,7 +390,11 @@ describe("memory_edit verbs", () => {
 
 	it("reports invalidate as unsupported and touches nothing", async () => {
 		const tool = MemoryEditTool.createIf(makeSession(memvidkbSettings()))!;
-		const result = await tool.execute("edit-invalidate", { op: "invalidate", id: RECORD_ID });
+		const result = await tool.execute("edit-invalidate", {
+			op: "invalidate",
+			id: RECORD_ID,
+			reason: "the stored note is stale and should stop being recalled",
+		});
 		expect(editDetails(result).status).toBe("unsupported");
 		expect(text(result)).toContain("unchanged");
 		expect(requests).toHaveLength(0);
@@ -388,9 +404,9 @@ describe("memory_edit verbs", () => {
 		await writeConfig({ remember: "off" });
 		const tool = MemoryEditTool.createIf(makeSession(memvidkbSettings()))!;
 		for (const params of [
-			{ op: "update" as const, id: RECORD_ID, content: "rewritten" },
-			{ op: "forget" as const, id: RECORD_ID },
-			{ op: "invalidate" as const, id: RECORD_ID },
+			{ op: "update" as const, id: RECORD_ID, content: "rewritten", reason: "the stored text is wrong" },
+			{ op: "forget" as const, id: RECORD_ID, reason: "the stored note is obsolete" },
+			{ op: "invalidate" as const, id: RECORD_ID, reason: "the stored note is stale" },
 		]) {
 			const result = await tool.execute(`edit-off-${params.op}`, params);
 			expect(editDetails(result).status, params.op).toBe("unsupported");
@@ -497,8 +513,8 @@ describe("memory tools route to the knowledge service", () => {
 		);
 	});
 
-	it("reflect frames retrieved records instead of inventing a synthesis", async () => {
-		const tool = MemoryReflectTool.createIf(makeSession(memvidkbSettings()))!;
+	it("memory_search frames retrieved records instead of inventing a synthesis", async () => {
+		const tool = MemorySearchTool.createIf(makeSession(memvidkbSettings()))!;
 		const result = await tool.execute("reflect-1", { query: "restart order", context: "incident" });
 
 		expect(requests).toHaveLength(1);
@@ -512,9 +528,9 @@ describe("memory tools route to the knowledge service", () => {
 		expect(rendered).toContain("(mv2://dev/deploy.md#chunk-0)");
 	});
 
-	it("reflect says so when there is nothing to reflect on", async () => {
+	it("memory_search says so when there is nothing to search for", async () => {
 		respond = () => Response.json(findBody(0));
-		const result = await MemoryReflectTool.createIf(makeSession(memvidkbSettings()))!.execute("reflect-empty", {
+		const result = await MemorySearchTool.createIf(makeSession(memvidkbSettings()))!.execute("reflect-empty", {
 			query: "anything",
 		});
 		expect(text(result)).toBe("No relevant information found to reflect on.");

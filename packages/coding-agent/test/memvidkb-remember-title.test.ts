@@ -235,6 +235,7 @@ describe("memvidkb edit update: successor title from the corrected text", () => 
 			op: "update",
 			id: PRIOR_ID,
 			content: corrected,
+			reason: "the stored runbook omits draining the connections before the gateway rolls",
 			expectedCapturedAt: PRIOR_CAPTURED_AT,
 		});
 		expect(result.status).toBe("updated");
@@ -254,6 +255,7 @@ describe("memvidkb edit update: successor title from the corrected text", () => 
 			op: "update",
 			id: PRIOR_ID,
 			content: long,
+			reason: "the stored runbook line is replaced wholesale to exercise the title cap",
 			expectedCapturedAt: PRIOR_CAPTURED_AT,
 		});
 		const sent = requests.find(r => r.method === "POST" && r.path.endsWith("/supersede"));
@@ -270,6 +272,7 @@ describe("memvidkb edit update: successor title from the corrected text", () => 
 			op: "update",
 			id: PRIOR_ID,
 			content: `${GATEWAY}\nSecond line.`,
+			reason: "the stored runbook gains the second step it never recorded",
 			expectedCapturedAt: PRIOR_CAPTURED_AT,
 		});
 		const detail = await inspectRecord(
