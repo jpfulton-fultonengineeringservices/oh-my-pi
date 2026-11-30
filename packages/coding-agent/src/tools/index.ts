@@ -755,7 +755,7 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		// mounted `recall`/`retain`/`reflect` for a config whose every call then threw inside
 		// `resolveMemoryBackend`; `off` mounts nothing, as before. See `isLiveMemoryBackend`.
 		if (isLiveMemoryBackend(memoryBackendId)) {
-			for (const name of ["recall", "retain", "reflect"]) {
+			for (const name of ["recall", "retain", "memory_search"]) {
 				if (!requestedTools.includes(name)) requestedTools.push(name);
 			}
 		}
@@ -826,7 +826,7 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 				cfgLaunchEnabled.get(session.settings)
 			);
 		}
-		if (name === "retain" || name === "recall" || name === "reflect") {
+		if (name === "retain" || name === "recall" || name === "memory_search") {
 			return isLiveMemoryBackend(memoryBackendId);
 		}
 		if (name === "memory_edit") {
