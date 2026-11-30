@@ -113,7 +113,7 @@ describe("resolveMemoryBackend", () => {
 			await expect(memory.save("a lesson")).rejects.toThrow(expected);
 			await expect(memory.list()).rejects.toThrow(expected);
 			await expect(
-			memory.edit({ op: "forget", id: "whatever", reason: "exercise the retired-backend refusal path" }),
+				memory.edit({ op: "forget", id: "whatever", reason: "exercise the retired-backend refusal path" }),
 			).rejects.toThrow(expected);
 		}
 	});

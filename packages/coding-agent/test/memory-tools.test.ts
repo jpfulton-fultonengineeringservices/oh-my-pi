@@ -1639,9 +1639,7 @@ describe("memory_edit.execute (Mnemopi backend)", () => {
 				id: "anything",
 				reason: "attempt to forget a memory with no per-session state registered",
 			}),
-		).rejects.toThrow(
-			/not initialised/i,
-		);
+		).rejects.toThrow(/not initialised/i);
 	});
 
 	it("renders backend stats and diagnostics for scoped banks", async () => {
