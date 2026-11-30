@@ -58,6 +58,8 @@ export interface MemvidkbBackendConfig {
 	injectRecall: boolean;
 	/** Byte ceiling for automatically injected recall, enforced by the injecting layer. */
 	recallMaxBytes: number;
+	/** Queries recalled at session startup, executed before the first turn. */
+	startupRecall: readonly string[];
 }
 
 /** One config load: the resolved backend config, or a prefixed failure. */
@@ -108,6 +110,7 @@ export async function loadMemvidkbBackendConfig(cwd: string): Promise<MemvidkbBa
 			remember: config.remember,
 			injectRecall: config.injectRecall,
 			recallMaxBytes: config.recallMaxBytes,
+			startupRecall: config.startupRecall,
 		},
 	};
 }

@@ -23,6 +23,11 @@
  * flush. The one thing held per session is the frozen recall block the two automatic
  * injection paths below adopt at conversation start — a read of central state, never a
  * write of it, and it lives only as long as the session object does.
+ *
+ * Startup recall (`startupRecall` in `.memvidkb`) is executed at `start()` and persisted
+ * to the session transcript, so a resumed session replays the same prompt bytes and hits
+ * the same provider prompt-cache entries. The freeze is recorded via
+ * `persistRecall()` and restored via `findPersistedRecall()` on session open.
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -35,6 +40,7 @@ import type { FindResponse, FindResultItem, RecordDetail, RecordListing } from "
 import { redactMemorySecrets } from "../memory-backend/redact";
 import type { Settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
+import { persistRecall, findPersistedRecall, type RecalledMemory } from "../memory-backend/recall-entry";
 import type {
 	MemoryBackend,
 	MemoryPromptPreparation,
@@ -608,6 +614,43 @@ export const memvidkbBackend = {
 		if (!track.ok) {
 			logger.warn("memvidkb: no track permitted for this context; backend inert.", { error: track.error });
 		}
+		// Execute startup recall queries and persist the freeze, so a resumed session
+		// replays the same prompt bytes. Each query is sequential and capped; the first
+		// answer that returns hits is frozen and persisted.
+		const { config } = loaded;
+		if (config.startupRecall.length > 0 && track.ok) {
+			for (const query of config.startupRecall) {
+				const trimmed = query.trim();
+				if (trimmed.length === 0) continue;
+				const scrubbed = redactMemorySecrets(trimmed);
+				let found: MemvidkbOutcome<FindResponse>;
+				try {
+					found = await findTrack(config, track.value, scrubbed, { limit: RECALL_INJECTION_LIMIT });
+				} catch {
+					continue;
+				}
+				if (!found.ok || found.data.results.length === 0) continue;
+				const block = renderRecallBlock(config, track.value, found.data.results);
+				if (block === undefined) continue;
+				const clipped = clipToByteBudget(block, config.recallMaxBytes);
+				if (clipped.length === 0) continue;
+				const memories: RecalledMemory[] = found.data.results.map(hit => ({
+					id: hit.uri,
+					text: hit.textSnippet,
+				}));
+				persistRecall(options.session.sessionManager, `memvidkb:${config.context}:${track.value}`, {
+					text: clipped,
+					memories,
+				});
+				logger.info("memvidkb: startup recall persisted", {
+					context: config.context,
+					track: track.value,
+					query: trimmed,
+					hits: memories.length,
+				});
+				break;
+			}
+		}
 	},
 
 	async buildDeveloperInstructions(_agentDir, cwd, _settings, _session): Promise<string | undefined> {
@@ -1000,6 +1043,8 @@ export const memvidkbBackend = {
 		promptText: string,
 		signal?: AbortSignal,
 	): Promise<MemoryPromptPreparation | undefined> {
+		// Check for a persisted recall from startup or an earlier session first.
+		// A persisted freeze is replayed verbatim so provider prompt-cache entries hit.
 		const gate = await openRecall(session.sessionManager.getCwd());
 		if (!gate.ok) return undefined;
 		const { config, track } = gate;
@@ -1024,6 +1069,21 @@ export const memvidkbBackend = {
 			// would double it, and a fresh read would rewrite it mid-conversation.
 			if (existing.delivered) return undefined;
 			return preparationFor(session, state, existing);
+		}
+
+		// No in-memory freeze yet; check the transcript for a persisted recall from
+		// startup or an earlier run of this conversation.
+		const persisted = findPersistedRecall(session.sessionManager, `memvidkb:${config.context}:${track}`);
+		if (persisted !== undefined) {
+			// Restore the persisted freeze verbatim. The memories are carried so a
+			// later change report can name what is still current.
+			const entry: FrozenRecall = {
+				block: persisted.text,
+				generation: ++state.sequence,
+				delivered: false,
+			};
+			state.frozen = entry;
+			return preparationFor(session, state, entry);
 		}
 
 		// The freeze proper. Only a conversation that has sent nothing yet may adopt a
@@ -1061,6 +1121,17 @@ export const memvidkbBackend = {
 			delivered: false,
 		};
 		state.frozen = entry;
+		// Persist the freeze to the session transcript so a resumed session replays the
+		// same prompt bytes. The scope is the context and track, so a cwd move or backend
+		// switch does not carry one project's memories into another.
+		const memories: RecalledMemory[] = found.data.results.map(hit => ({
+			id: hit.uri,
+			text: hit.textSnippet,
+		}));
+		persistRecall(session.sessionManager, `memvidkb:${config.context}:${track}`, {
+			text: entry.block,
+			memories,
+		});
 		return preparationFor(session, state, entry);
 	},
 
