@@ -4,9 +4,9 @@
  *
  * The service is stubbed in-process with `Bun.serve` exactly as `test/memvidkb-backend.test.ts`
  * does, and the client is never mocked, so every arm here drives real `fetch` traffic through
- * `src/memvidkb/client.ts`. The sessions are fakes exposing only the two members the hooks
- * read (`sessionManager.getCwd`/`getSessionFile` and `agent.state.messages`), which is the same
- * surface `test/hindsight-backend.test.ts` fakes for its own backend.
+ * `src/memvidkb/client.ts`. The sessions are fakes exposing the members the hooks read
+ * (`sessionManager.getCwd`/`getSessionFile`/`getBranch`/`appendCustomEntry` and
+ * `agent.state.messages`), the same surface the F-10 persisted-recall scan consumes.
  *
  * The centre of gravity is the cache-stability freeze. A central knowledge service is written
  * to by other workspaces at arbitrary times, so a running conversation must not see its prompt
@@ -88,7 +88,12 @@ function dropConfig(dir: string): void {
 
 interface FakeRecallSession {
 	agent: { state: { messages: unknown[] } };
-	sessionManager: { getCwd: () => string; getSessionFile: () => string | null };
+	sessionManager: {
+		getCwd: () => string;
+		getSessionFile: () => string | null;
+		getBranch: () => unknown[];
+		appendCustomEntry: (customType: string, data: unknown) => void;
+	};
 	sessionFile: string | null;
 }
 
@@ -97,11 +102,16 @@ interface FakeRecallSession {
  * simulate the first request going out, which is the event the freeze keys on.
  */
 function makeSession(cwd: string, sessionFile: string, messages: unknown[] = []): FakeRecallSession {
+	const branch: unknown[] = [];
 	return {
 		agent: { state: { messages } },
 		sessionManager: {
 			getCwd: () => cwd,
 			getSessionFile: () => sessionFile,
+			getBranch: () => branch,
+			appendCustomEntry: (customType, data) => {
+				branch.push({ type: "custom", customType, data });
+			},
 		},
 		sessionFile,
 	};
@@ -223,6 +233,26 @@ describe("memvidkb beforeAgentStartPrompt injection", () => {
 		const context = preparation?.context ?? "";
 		expect(context).toContain("[REDACTED]");
 		expect(context).not.toContain(SECRET);
+	});
+
+	it("restores a persisted recall from the transcript without re-reading the service", async () => {
+		const session = makeSession(temp.path(), "/sessions/persisted.jsonl");
+		// F-10 restore: a previous process committed the block and the turn that consumed
+		// it followed. The hook must hand the block back verbatim from the transcript and
+		// never query the service — the resume's prompt bytes match the original run.
+		session.sessionManager.appendCustomEntry("memory_recall", {
+			version: 1,
+			scope: "memvidkb:fulton:dev",
+			text: "ROLL THE GATEWAY FIRST.",
+			memories: [{ id: "frame-0", text: "Roll the gateway first." }],
+		});
+		session.sessionManager.getBranch().push({ type: "message" });
+
+		const preparation = await memvidkbBackend.beforeAgentStartPrompt(session as never, "how do I deploy?");
+
+		expect(preparation?.context).toContain("ROLL THE GATEWAY FIRST.");
+		expect(findRequests()).toHaveLength(0);
+		expect(preparation?.commit()).toBe(true);
 	});
 
 	it("keeps a blank prompt from querying the service at all", async () => {
