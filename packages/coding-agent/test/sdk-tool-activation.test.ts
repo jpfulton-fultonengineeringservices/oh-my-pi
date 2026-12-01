@@ -2135,6 +2135,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				"recall",
 				"retain",
 				"reflect",
+				"memory_search",
+				"memory_edit",
+				"memory_list",
 				"learn",
 				"manage_skill",
 				"default_active_tool",
@@ -2183,7 +2186,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 					"sdk_custom_tool",
 					"recall",
 					"retain",
-					"reflect",
+					"memory_search",
+					"memory_edit",
+					"memory_list",
 				]),
 			);
 		} finally {
