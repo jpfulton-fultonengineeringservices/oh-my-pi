@@ -18,12 +18,17 @@
  * way `clearMemoryToolDeveloperInstructionsCache` does for the local engine, and `commit` re-reads
  * conversation ownership instead of trusting that the hook ran again. The recall ceiling is
  * asserted in bytes, because that is the unit `.memvidkb` documents.
+ *
+ * The freeze is also pinned to the transcript, and both halves of that are asserted here: the
+ * `startupRecall` queries `start()` runs, and the persist→restore round trip a resumed session
+ * needs for byte-identical prompt replay.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { rmSync } from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { memvidkbBackend } from "../src/memvidkb/backend";
+import { MEMORY_RECALL_ENTRY_TYPE } from "../src/memory-backend/recall-entry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 
 const TOKEN = "kb-injection-test-bearer";
@@ -547,6 +552,109 @@ describe("memvidkb clear (explicit /memory clear)", () => {
 			second?.context,
 		);
 		expect(second?.commit()).toBe(true);
+		expect(findRequests()).toHaveLength(2);
+	});
+});
+
+describe("memvidkb persisted recall (persist→restore round trip)", () => {
+	it("persists the freeze to the transcript and replays it verbatim to a resumed session", async () => {
+		type PersistedEntryData = {
+			version: number;
+			scope: string;
+			text: string;
+			memories: { id: string; text: string; cut?: true }[];
+		};
+		const session = makeSession(temp.path(), "/sessions/persisted.jsonl");
+
+		const preparation = await memvidkbBackend.beforeAgentStartPrompt(session as never, "deploy");
+		const block = preparation?.context ?? "";
+		expect(block).toContain(EARLY_SNIPPET);
+		expect(preparation?.commit()).toBe(true);
+
+		// The persist side is what makes the restore arm load-bearing: the WeakMap freeze dies with
+		// the session object, so without this transcript entry a resumed session would re-query the
+		// service and could freeze to different prompt bytes than the conversation was cached on.
+		const branch = session.sessionManager.getBranch();
+		const recallEntries = branch.filter(
+			entry =>
+				(entry as { type?: string; customType?: string }).type === "custom" &&
+				(entry as { customType?: string }).customType === MEMORY_RECALL_ENTRY_TYPE,
+		);
+		expect(recallEntries).toHaveLength(1);
+		const data = (recallEntries[0] as { data: PersistedEntryData }).data;
+		expect(data.version).toBe(1);
+		expect(data.scope).toBe("memvidkb:fulton:dev");
+		expect(data.text).toBe(block);
+		expect(data.memories).toEqual([{ id: "mv2://dev/deploy.md#chunk-0", text: EARLY_SNIPPET }]);
+
+		// A recall no turn adopted is not a frozen prompt — `findPersistedRecall` only restores one
+		// that a turn followed — so the resumed branch carries the user message the delivery produced.
+		branch.push({ type: "message", message: { role: "user", content: "deploy", timestamp: 0 } });
+		const resumed: FakeRecallSession = {
+			agent: { state: { messages: [] } },
+			sessionManager: {
+				getCwd: () => temp.path(),
+				getSessionFile: () => "/sessions/persisted.jsonl",
+				getBranch: () => branch,
+				appendCustomEntry: (customType, entryData) => {
+					branch.push({ type: "custom", customType, data: entryData });
+				},
+			},
+			sessionFile: "/sessions/persisted.jsonl",
+		};
+
+		// A different question, so a block naming the old one can only arrive by restore.
+		const restored = await memvidkbBackend.beforeAgentStartPrompt(resumed as never, "something else");
+		expect(restored?.context).toBe(block);
+		expect(restored?.context).toContain(EARLY_SNIPPET);
+		expect(restored?.commit()).toBe(true);
+		// The restore arm read the transcript, not the service.
+		expect(findRequests()).toHaveLength(1);
+	});
+});
+
+describe("memvidkb startupRecall at start()", () => {
+	it("runs the startup queries and persists the first answered one", async () => {
+		await writeConfigTo(temp.path(), { startupRecall: ["deploy order", "second query"] });
+		const session = makeSession(temp.path(), "/sessions/startup.jsonl");
+
+		await memvidkbBackend.start({ session } as never);
+
+		// The stub answers every query, so the loop must freeze on the first hit and never send the
+		// second: startup recall is one frozen block for the session, not a fan-out of queries.
+		const finds = findRequests();
+		expect(finds).toHaveLength(1);
+		expect((JSON.parse(finds[0].body) as { query: string }).query).toBe("deploy order");
+
+		// Startup persist is what makes a resumed session replay identical prompt bytes, and so hit
+		// the same provider prompt-cache entries; an unpersisted startup recall is a lost cache key.
+		const branch = session.sessionManager.getBranch();
+		const recallEntries = branch.filter(
+			entry =>
+				(entry as { type?: string; customType?: string }).type === "custom" &&
+				(entry as { customType?: string }).customType === MEMORY_RECALL_ENTRY_TYPE,
+		);
+		expect(recallEntries).toHaveLength(1);
+		const data = (
+			recallEntries[0] as {
+				data: { scope: string; text: string; memories: { id: string; text: string }[] };
+			}
+		).data;
+		expect(data.scope).toBe("memvidkb:fulton:dev");
+		expect(data.memories).toEqual([{ id: "mv2://dev/deploy.md#chunk-0", text: EARLY_SNIPPET }]);
+		expect(data.text).toContain("## Memvid recall");
+	});
+
+	it("survives an outage with nothing persisted and both queries tried", async () => {
+		await writeConfigTo(temp.path(), { startupRecall: ["deploy order", "second query"] });
+		const session = makeSession(temp.path(), "/sessions/startup-outage.jsonl");
+		respond = () => new Response("boom", { status: 500 });
+
+		// Non-throwing by contract: a misconfigured or down knowledge service may never break the
+		// agent loop, and a failed read is not an answer, so it must not freeze anything either.
+		await memvidkbBackend.start({ session } as never);
+
+		expect(session.sessionManager.getBranch()).toHaveLength(0);
 		expect(findRequests()).toHaveLength(2);
 	});
 });
