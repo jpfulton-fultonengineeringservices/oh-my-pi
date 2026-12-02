@@ -135,8 +135,10 @@ cp "$natives_pkg_backup" "$ROOT_DIR/packages/natives/package.json"
 
 # 3. Pack the remaining workspace packages (natives core and coding-agent
 #    handled separately). `collab-web` is private but still packed here so its
-#    prepack build and tarball file list stay release-safe.
-for pkg in utils wire omptype catalog ai mnemopi snapcompact agent tui stats collab-web; do
+#    prepack build and tarball file list stay release-safe. `tavily` is
+#    fork-only (`@oh-my-pi/pi-tavily`, not published to the upstream npm
+#    scope), so the tarball stage must satisfy it from the local tarball.
+for pkg in utils wire omptype catalog ai mnemopi snapcompact agent tui stats tavily collab-web; do
    (
       cd "$ROOT_DIR/packages/$pkg"
       bun pm pack --destination "$TARBALL_DIR" --quiet >/dev/null
@@ -171,6 +173,7 @@ snapcompact_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-snapcompact-*.tgz)"
 agent_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-pi-agent-core-*.tgz)"
 tui_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-pi-tui-*.tgz)"
 stats_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-omp-stats-*.tgz)"
+tavily_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-pi-tavily-*.tgz)"
 coding_agent_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-pi-coding-agent-*.tgz)"
 collab_web_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-collab-web-*.tgz)"
 
@@ -197,13 +200,14 @@ mkdir -p "$TARBALL_APP_DIR"
 			'@oh-my-pi/pi-agent-core': '$agent_tgz',
 			'@oh-my-pi/pi-tui': '$tui_tgz',
 			'@oh-my-pi/omp-stats': '$stats_tgz',
+			'@oh-my-pi/pi-tavily': '$tavily_tgz',
 			'@oh-my-pi/pi-coding-agent': '$coding_agent_tgz',
 			'@oh-my-pi/collab-web': '$collab_web_tgz'
 		};
 		require('fs').writeFileSync('package.json', JSON.stringify(pkg, null, 2));
 	"
 
-   bun add "$utils_tgz" "$wire_tgz" "$omptype_tgz" "$natives_tgz" "$catalog_tgz" "$ai_tgz" "$mnemopi_tgz" "$snapcompact_tgz" "$agent_tgz" "$tui_tgz" "$stats_tgz" "$coding_agent_tgz" "$collab_web_tgz"
+   bun add "$utils_tgz" "$wire_tgz" "$omptype_tgz" "$natives_tgz" "$catalog_tgz" "$ai_tgz" "$mnemopi_tgz" "$snapcompact_tgz" "$agent_tgz" "$tui_tgz" "$stats_tgz" "$tavily_tgz" "$coding_agent_tgz" "$collab_web_tgz"
    # The platform leaf must arrive through the core's optionalDependencies +
    # override, not as a direct dependency — assert it landed before smoking so a
    # resolution regression is distinguishable from a runtime loader bug.
@@ -226,6 +230,14 @@ mkdir -p "$TARBALL_APP_DIR"
    ')"
    [ "$omptype_probe" = "omp:false:tb" ] || {
       echo "Unexpected @oh-my-pi/omptype probe result: $omptype_probe"
+      exit 1
+   }
+   # `@oh-my-pi/pi-tavily` is fork-only, so it can only resolve here from the
+   # local tarball (the override above). Prove the installed copy loads, so a
+   # resolution regression cannot masquerade as a registry outage.
+   tavily_probe="$(bun -e 'import { createTavilyClient } from "@oh-my-pi/pi-tavily"; process.stdout.write(typeof createTavilyClient);')"
+   [ "$tavily_probe" = "function" ] || {
+      echo "Unexpected @oh-my-pi/pi-tavily probe result: $tavily_probe"
       exit 1
    }
    [ -f "node_modules/@oh-my-pi/collab-web/dist/index.html" ] || {
