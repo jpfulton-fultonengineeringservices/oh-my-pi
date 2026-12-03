@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryListDescription from "../prompts/tools/memory-list.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import { memvidkbBackend } from "../memvidkb/backend";
+import { hasMemvidkbBinding } from "../memvidkb/binding";
 import type { MemoryBackendListItem } from "../memory-backend/types";
 import type { ToolSession } from ".";
 
@@ -71,6 +72,9 @@ export class MemoryListTool implements AgentTool<typeof memoryListSchema> {
 		// Only the knowledge service has a listable store; every other backend either has
 		// no listing route or exposes its inventory through `/memory stats` instead.
 		if (cfgMemoryBackend.get(session.settings) !== "memvidkb") return null;
+		// A `memvidkb` selection with no resolvable `.memvidkb` binding mounts a tool that can
+		// only refuse; the plan gate in `./index` makes the same call, so both routes agree.
+		if (!hasMemvidkbBinding(session.cwd)) return null;
 		return new MemoryListTool(session);
 	}
 

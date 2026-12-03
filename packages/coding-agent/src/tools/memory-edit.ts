@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import { memvidkbBackend } from "../memvidkb/backend";
+import { hasMemvidkbBinding } from "../memvidkb/binding";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -55,6 +56,9 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	static createIf(session: ToolSession): MemoryEditTool | null {
 		const backend = cfgMemoryBackend.get(session.settings);
 		if (backend !== "mnemopi" && backend !== "memvidkb") return null;
+		// A `memvidkb` selection with no resolvable `.memvidkb` binding mounts a tool that can
+		// only refuse; the plan gate in `./index` makes the same call, so both routes agree.
+		if (backend === "memvidkb" && !hasMemvidkbBinding(session.cwd)) return null;
 		return new MemoryEditTool(session);
 	}
 

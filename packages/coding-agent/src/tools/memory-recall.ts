@@ -4,6 +4,7 @@ import { logger, prompt, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import { memvidkbBackend } from "../memvidkb/backend";
+import { hasMemvidkbBinding } from "../memvidkb/binding";
 import type { MemoryBackendSearchItem } from "../memory-backend/types";
 import type { ToolSession } from ".";
 
@@ -92,6 +93,9 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 		// refactor removes it. Re-adding `hindsight` to this list is not the fix — the mount pin
 		// in test/memory-tools.test.ts refuses that registration on purpose.
 		if (backend !== "mnemopi" && backend !== "memvidkb") return null;
+		// A `memvidkb` selection with no resolvable `.memvidkb` binding mounts a tool that can
+		// only refuse; the plan gate in `./index` makes the same call, so both routes agree.
+		if (backend === "memvidkb" && !hasMemvidkbBinding(session.cwd)) return null;
 		return new MemoryRecallTool(session);
 	}
 
