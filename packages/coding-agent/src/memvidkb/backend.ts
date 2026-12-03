@@ -37,7 +37,7 @@ import { eraseDocument, inspectRecord, supersedeRecord } from "./client-records"
 import { loadMemvidkbBackendConfig, selectDefaultTrack, type MemvidkbBackendConfig } from "./config";
 import { KNOWLEDGE_ERROR_PREFIX } from "./errors";
 import type { FindResponse, FindResultItem, RecordDetail, RecordListing } from "./dto";
-import { redactMemorySecrets } from "../memory-backend/redact";
+import { redactMemorySecrets } from "../utils/memory-redaction";
 import type { Settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { persistRecall, findPersistedRecall, type RecalledMemory } from "../memory-backend/recall-entry";
@@ -185,6 +185,26 @@ function rememberTags(context: string | undefined): string[] | undefined {
 	const trimmed = context?.trim();
 	if (trimmed === undefined || trimmed.length === 0) return undefined;
 	return [`${REMEMBER_CONTEXT_TAG_PREFIX}${trimmed}`];
+}
+
+/**
+ * Every tag one save sends: the derived `context=` label first, then the caller's own.
+ *
+ * All of them are scrubbed, for the reason the body is: a tag is stored text that every
+ * workspace bound to this context can list, and a token pasted into one is exactly as
+ * durable as a token pasted into the content. Duplicates collapse, and an empty result
+ * becomes `undefined` so the field stays off the wire rather than arriving as `[]`.
+ *
+ * @param context - The caller's free-text context, carried as a recoverable tag.
+ * @param tags - Labels the caller supplied for this row.
+ * @returns The scrubbed tag list, or `undefined` when there are none.
+ */
+function saveTags(context: string | undefined, tags: readonly string[] | undefined): string[] | undefined {
+	const all = [...(rememberTags(context) ?? []), ...(tags ?? [])]
+		.map(tag => redactMemorySecrets(tag.trim()))
+		.filter(tag => tag.length > 0);
+	const unique = [...new Set(all)];
+	return unique.length > 0 ? unique : undefined;
 }
 
 /**
@@ -431,6 +451,26 @@ function oneLine(value: string): string {
 }
 
 /**
+ * The persisted memories one recall produced, each under the handle a caller can act on.
+ *
+ * `RecalledMemory.id` is the identity a later change report names and a write verb
+ * addresses, so it is the record id when the hit names a record and the hit's own uri only
+ * when it does not — a document chunk has no record route, and handing back an id derived
+ * from one would fail on the next call. Same derivation `search` uses for `id`/`pointer`
+ * (`recordIdFromUri`), so one hit has one handle on every surface.
+ *
+ * @param track - The track the hits were retrieved from; the uri's authority is that name.
+ * @param results - The find hits, in the service's ranking order.
+ * @returns One recalled memory per hit, in the same order.
+ */
+function recalledMemories(track: string, results: readonly FindResultItem[]): RecalledMemory[] {
+	return results.map(hit => ({
+		id: recordIdFromUri(track, hit.uri) ?? hit.uri,
+		text: hit.textSnippet,
+	}));
+}
+
+/**
  * Render the block both automatic recall paths inject.
  *
  * Service text is quoted, never interpreted, and carries the standing instruction that it
@@ -528,9 +568,21 @@ function preparationFor(
 	};
 }
 
-/** Config, consent, and track one automatic recall needs — or the reason it gets none. */
+/**
+ * Config, consent, and track one automatic recall needs — or the reason it gets none.
+ *
+ * `fresh` says whether the caller may query the service. It is false when the operator
+ * declined unprompted recall but a block this conversation already delivered may still be
+ * replayed: replay injects nothing new, and refusing it would change prompt bytes the
+ * conversation's request was already cached on.
+ */
 type RecallGate =
-	| { readonly ok: true; readonly config: MemvidkbBackendConfig; readonly track: string }
+	| {
+			readonly ok: true;
+			readonly config: MemvidkbBackendConfig;
+			readonly track: string;
+			readonly fresh: boolean;
+	  }
 	| { readonly ok: false };
 
 /**
@@ -550,13 +602,12 @@ async function openRecall(cwd: string): Promise<RecallGate> {
 	const loaded = await loadMemvidkbBackendConfig(cwd);
 	if (!loaded.ok) return { ok: false };
 	const config = loaded.config;
-	// The operator's standing refusal of unprompted recall. `memory_search` is the model
-	// asking for knowledge itself and stays available with this off, just as `remember:
-	// "off"` refuses writes without blinding `search`.
-	if (!config.injectRecall) return { ok: false };
 	const track = selectDefaultTrack(config);
 	if (!track.ok) return { ok: false };
-	return { ok: true, config, track: track.value };
+	// The operator's standing refusal of unprompted recall gates *reading the service*, not
+	// replaying a freeze. `memory_search` is the model asking for knowledge itself and stays
+	// available either way, just as `remember: "off"` refuses writes without blinding `search`.
+	return { ok: true, config, track: track.value, fresh: config.injectRecall };
 }
 
 /**
@@ -617,8 +668,20 @@ export const memvidkbBackend = {
 		// Execute startup recall queries and persist the freeze, so a resumed session
 		// replays the same prompt bytes. Each query is sequential and capped; the first
 		// answer that returns hits is frozen and persisted.
+		//
+		// A conversation that already froze a block must not run this again: a resume
+		// re-enters `start()`, and answering from today's track would persist a *different*
+		// block than the one the conversation's prompt was cached on. The transcript is the
+		// authority for a conversation that already has one, so it is read first and the
+		// queries are skipped when it answers.
 		const { config } = loaded;
-		if (config.startupRecall.length > 0 && track.ok) {
+		const scope = track.ok ? `memvidkb:${config.context}:${track.value}` : undefined;
+		const alreadyFrozen =
+			scope !== undefined && findPersistedRecall(options.session.sessionManager, scope) !== undefined;
+		// A startup query is unprompted recall, so it needs the same consent a turn-start
+		// recall does; without it the backend stays inert rather than reading behind the
+		// operator's refusal.
+		if (config.startupRecall.length > 0 && config.injectRecall && track.ok && !alreadyFrozen) {
 			for (const query of config.startupRecall) {
 				const trimmed = query.trim();
 				if (trimmed.length === 0) continue;
@@ -634,10 +697,7 @@ export const memvidkbBackend = {
 				if (block === undefined) continue;
 				const clipped = clipToByteBudget(block, config.recallMaxBytes);
 				if (clipped.length === 0) continue;
-				const memories: RecalledMemory[] = found.data.results.map(hit => ({
-					id: hit.uri,
-					text: hit.textSnippet,
-				}));
+				const memories = recalledMemories(track.value, found.data.results);
 				persistRecall(options.session.sessionManager, `memvidkb:${config.context}:${track.value}`, {
 					text: clipped,
 					memories,
@@ -833,7 +893,13 @@ export const memvidkbBackend = {
 			// Title from the record's own (scrubbed) first line; the caller's context
 			// rides as a recoverable `context=` tag — never as the title (see above).
 			title: rememberTitle(redactMemorySecrets(content)),
-			tags: rememberTags(input.context),
+			// The tag is the same caller text as `context`, so it is scrubbed the same way:
+			// a token pasted into a context label would otherwise be durable and readable
+			// from every workspace bound to this context, which is what scrubbing the body
+			// exists to prevent.
+			// Caller tags ride alongside the derived `context=` one, so a record written with
+			// labels is listable by them instead of arriving untagged.
+			tags: saveTags(input.context, input.tags),
 		});
 		if (!stored.ok) return saveFailure(stored.error);
 		if (input.importance === undefined) return { backend: "memvidkb", stored: 1, ids: [stored.data.id] };
@@ -1092,6 +1158,9 @@ export const memvidkbBackend = {
 		// The freeze proper. Only a conversation that has sent nothing yet may adopt a
 		// block; anything later waits for the next session, whose cache key differs.
 		if (memvidkbConversationStarted(session)) return undefined;
+		// Everything below reads the service. The replay arms above deliberately ran before
+		// this check, because a delivered block is not a new read.
+		if (!gate.fresh) return undefined;
 
 		const query = promptText.trim();
 		if (query.length === 0) return undefined;
@@ -1127,10 +1196,7 @@ export const memvidkbBackend = {
 		// Persist the freeze to the session transcript so a resumed session replays the
 		// same prompt bytes. The scope is the context and track, so a cwd move or backend
 		// switch does not carry one project's memories into another.
-		const memories: RecalledMemory[] = found.data.results.map(hit => ({
-			id: hit.uri,
-			text: hit.textSnippet,
-		}));
+		const memories = recalledMemories(track, found.data.results);
 		persistRecall(session.sessionManager, `memvidkb:${config.context}:${track}`, {
 			text: entry.block,
 			memories,
@@ -1174,6 +1240,9 @@ export const memvidkbBackend = {
 		const gate = await openRecall(cwd);
 		if (!gate.ok) return undefined;
 		const { config, track } = gate;
+		// A compaction summarization is a new read, so it needs the operator's consent for
+		// unprompted recall; nothing here replays a freeze.
+		if (!gate.fresh) return undefined;
 
 		const query = lastUserTurnText(messages);
 		if (query === undefined) return undefined;

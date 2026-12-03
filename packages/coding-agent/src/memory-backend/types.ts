@@ -80,6 +80,16 @@ export interface MemoryBackendSaveInput {
 	source?: string;
 	importance?: number;
 	/**
+	 * Caller-supplied labels for the row, beside any the backend derives from `context`.
+	 *
+	 * A backend that stores tags keeps them listable and filterable; one that does not
+	 * ignores the field rather than folding it into the text, which would put data on the
+	 * wire the service never documented. The memvidkb route accepts them
+	 * (`RememberRequest.tags`, `src/api/records/dto.rs:40-42`), so dropping them here was
+	 * the only reason every record it wrote was untagged.
+	 */
+	tags?: readonly string[];
+	/**
 	 * Gateway provider that produced the content being stored — per-call provenance, never
 	 * a `.memvidkb` key. The memvidkb backend sends it as the record's `provider` and
 	 * refuses locally, before anything is sent, when the workspace's `.memvidkb` "providers"

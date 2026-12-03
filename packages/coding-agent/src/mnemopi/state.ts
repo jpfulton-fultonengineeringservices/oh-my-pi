@@ -29,7 +29,7 @@ import {
 } from "../memory-backend/recall-entry";
 import { memoryToolRefs } from "../memory-backend/tool-names";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
-import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
+import { redactMemorySecrets, redactRememberWrite } from "../utils/memory-redaction";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import memoryRecallChangesPrompt from "../prompts/system/memory-recall-changes.md" with { type: "text" };
