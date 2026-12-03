@@ -4,8 +4,11 @@
  * Authority for everything in the tables below is the eleven-verb surface already merged in
  * the config repo:
  *   - `extensions/lib/knowledge/client.ts:121-140` — the status -> failure-prefix map
- *     (401 unauthorized, 403 forbidden, 404 not_found, 400 validation, 409 file_locked,
- *     429 and 5xx unreachable);
+ *     (401 unauthorized, 403 forbidden, 404 not_found, 400 validation, 409 conflict,
+ *     429 and 5xx unreachable). 409 is one status over four service codes
+ *     (`file_locked`, `capability_unavailable`, `lex_index_incomplete`, `index_unusable`
+ *     — `src/error/response.rs:32,39,62`), so the code the body names selects the
+ *     wording; `test/memvidkb-conflict.test.ts` pins that mapping;
  *   - `extensions/lib/knowledge/errors.ts` — `ERROR_PREFIX`, whose values the
  *     `KNOWLEDGE_ERROR_PREFIX` table mirrors;
  *   - `extensions/lib/knowledge/dto.ts` — canonical response field spellings, notably
@@ -95,7 +98,9 @@ const STATUS_TAXONOMY = [
 	{ status: 403, prefix: KNOWLEDGE_ERROR_PREFIX.forbidden, label: "403 forbidden" },
 	{ status: 404, prefix: KNOWLEDGE_ERROR_PREFIX.notFound, label: "404 not_found" },
 	{ status: 400, prefix: KNOWLEDGE_ERROR_PREFIX.unavailable, label: "400 validation" },
-	{ status: 409, prefix: KNOWLEDGE_ERROR_PREFIX.unavailable, label: "409 file_locked" },
+	// A body with no envelope code is reported as a plain conflict, never guessed at as a
+	// file lock — the code-specific wording is pinned in `memvidkb-conflict.test.ts`.
+	{ status: 409, prefix: KNOWLEDGE_ERROR_PREFIX.unavailable, label: "409 conflict" },
 	{ status: 429, prefix: KNOWLEDGE_ERROR_PREFIX.unreachable, label: "HTTP 429" },
 	{ status: 503, prefix: KNOWLEDGE_ERROR_PREFIX.unreachable, label: "HTTP 503" },
 ] as const;
