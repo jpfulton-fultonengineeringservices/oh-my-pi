@@ -168,13 +168,18 @@ describe("memvidkb client conflict taxonomy", () => {
 	it("never echoes the bearer, even inside the code it prints", async () => {
 		// The label is service-controlled text on its way to the model, and it is
 		// interpolated outside the detail's own redaction, so it must not carry the
-		// bearer out either.
+		// bearer out either. Whole-string, and asserted on the label itself: the old
+		// client already redacted the detail, so `not.toContain` alone passed there too.
 		respond = () => envelope(`conflict_${TOKEN}`, "see the note above");
 		const outcome = await findTrack(endpoint(), "dev", "q");
 		expect(outcome.ok).toBe(false);
 		if (outcome.ok) return;
+		expect(outcome.error).toEqual(
+			`${KNOWLEDGE_ERROR_PREFIX.unavailable}POST /memories/dev/find for find on track "dev" against ${baseUrl} ` +
+				"was refused because the store refused this request and only its own code names why " +
+				"(409 conflict_[redacted]): conflict_[redacted]: see the note above",
+		);
 		expect(outcome.error).not.toContain(TOKEN);
-		expect(outcome.error).toContain("[redacted]");
 	});
 
 	it("carries the code mapping onto the write verbs, where a conflict decides the retry", async () => {
@@ -201,7 +206,12 @@ describe("memvidkb client conflict taxonomy", () => {
 		});
 		expect(swapped.ok).toBe(false);
 		if (swapped.ok) return;
-		expect(swapped.error).toContain("(409 capability_unavailable)");
-		expect(swapped.error).not.toContain("file_locked");
+		// Whole-string, like the remember arm: a wording regression that merely kept the
+		// code in the parenthetical must not stay green.
+		expect(swapped.error).toEqual(
+			`${KNOWLEDGE_ERROR_PREFIX.unavailable}POST /memories/dev/records/rec-42/supersede for supersede of record "rec-42" in track "dev" ` +
+				`against ${baseUrl} was refused because the store does not provide a capability this request needs ` +
+				"(409 capability_unavailable): capability_unavailable: the requested mode needs an index this store lacks",
+		);
 	});
 });
