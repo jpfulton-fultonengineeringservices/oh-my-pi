@@ -44,20 +44,30 @@ import { MemorySearchTool } from "@oh-my-pi/pi-coding-agent/tools/memory-search"
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, logger, TempDir } from "@oh-my-pi/pi-utils";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 
 const TEST_SESSION_ID = "test-session-id";
+/** The bearer the workspace `.memvidkb` names; the mount requires it to resolve a binding. */
+const TOKEN_ENV = "MEMVIDKB_PARITY_TEST_TOKEN";
+const TOKEN = "kb-parity-test-bearer";
 
 let registeredMnemopiState: MnemopiSessionState | undefined;
 let tempDbPath: string | undefined;
 let tempDbDir: TempDir | undefined;
 
-function makeSession(settings: Settings, sessionId: string | null = TEST_SESSION_ID): ToolSession {
+function makeSession(
+	settings: Settings,
+	sessionId: string | null = TEST_SESSION_ID,
+	// The memvidkb mount decides on the workspace's `.memvidkb` binding (see
+	// `src/memvidkb/binding.ts`), so an arm that asserts the KB tools mount has to name
+	// the directory that carries the document; `/tmp` is what the arms that never touch
+	// the KB gate leave it at.
+	cwd = "/tmp",
+): ToolSession {
 	return {
-		cwd: "/tmp",
+		cwd,
 		hasUI: false,
 		settings,
 		getSessionFile: () => null,
@@ -178,34 +188,66 @@ describe("Mnemopi tool factories", () => {
 		// The KB is the backend these verbs were written for, so the gate above is not
 		// "only mnemopi gets tools": a configured KB session gets all five, and `memory_list`
 		// — which has no local equivalent — is offered for the KB and nothing else.
-		const agentDir = TempDir.createSync("@memvidkb-gating-");
-		const originalAgentDir = getAgentDir();
+		//
+		// The mount decides on the workspace's `.memvidkb` binding, so the document goes at the
+		// session's cwd — the directory the session's own sessions name — and not into agentDir,
+		// which no binding reader looks at. `TOKEN_ENV` is what the token env var names, so both
+		// halves of the binding are present before the factory is asked.
+		const workspace = TempDir.createSync("@memvidkb-gating-");
+		const originalToken = process.env[TOKEN_ENV];
+		// The unbound arm gets its **own** root: nested under `workspace`, the authoritative
+		// reader's upward walk would find the parent `.memvidkb` and call it a binding, which
+		// is the opposite of what this arm asserts.
+		const unboundWorkspace = TempDir.createSync("@memvidkb-unbound-");
 		try {
-			setAgentDir(agentDir.path());
+			process.env[TOKEN_ENV] = TOKEN;
 			await fs.writeFile(
-				path.join(agentDir.path(), ".memvidkb"),
+				path.join(workspace.path(), ".memvidkb"),
 				JSON.stringify({
 					schema: 1,
 					baseUrl: "http://127.0.0.1:9",
-					tracks: { kb: { enabled: true, default: true } },
+					// The authoritative reader requires `tracks` to be a `string[]`; the config
+					// repo's object shape is refused as INVALID_CONFIG and never was a binding.
+					context: "fulton",
+					tokenEnvVar: TOKEN_ENV,
+					providers: ["litellm"],
+					tracks: ["dev", "notes"],
 					consent: { discover: "on", remember: "ask", reflect: "on", share: "off" },
 				}),
 				"utf8",
 			);
-			const session = makeSession(Settings.isolated({ "memory.backend": "memvidkb" }));
+			const session = makeSession(
+				Settings.isolated({ "memory.backend": "memvidkb" }),
+				TEST_SESSION_ID,
+				workspace.path(),
+			);
 			expect(MemoryRetainTool.createIf(session)).toBeInstanceOf(MemoryRetainTool);
 			expect(MemoryRecallTool.createIf(session)).toBeInstanceOf(MemoryRecallTool);
 			expect(MemorySearchTool.createIf(session)).toBeInstanceOf(MemorySearchTool);
 			expect(MemoryEditTool.createIf(session)).toBeInstanceOf(MemoryEditTool);
 			expect(MemoryListTool.createIf(session)).toBeInstanceOf(MemoryListTool);
+			// The negative control for the whole arm: a memvidkb selection with **no** binding at
+			// the session cwd mounts nothing, which is the defect this gate closes.
+			const unbound = makeSession(
+				Settings.isolated({ "memory.backend": "memvidkb", "memories.enabled": false }),
+				TEST_SESSION_ID,
+				unboundWorkspace.path(),
+			);
+			expect(MemoryListTool.createIf(unbound)).toBeNull();
+			expect(MemoryRecallTool.createIf(unbound)).toBeNull();
+			expect(MemoryRetainTool.createIf(unbound)).toBeNull();
+			expect(MemorySearchTool.createIf(unbound)).toBeNull();
+			expect(MemoryEditTool.createIf(unbound)).toBeNull();
 			expect(
 				MemoryListTool.createIf(
 					makeSession(Settings.isolated({ "memory.backend": "off", "memories.enabled": false })),
 				),
 			).toBeNull();
 		} finally {
-			setAgentDir(originalAgentDir);
-			await agentDir.remove();
+			if (originalToken === undefined) delete process.env[TOKEN_ENV];
+			else process.env[TOKEN_ENV] = originalToken;
+			await workspace.remove();
+			await unboundWorkspace.remove();
 		}
 	});
 
@@ -1764,14 +1806,42 @@ describe("memory.backend retirement", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("mounts the memvidkb memory tools for a session that never chose a backend", () => {
+	it("mounts the memvidkb memory tools for a session that never chose a backend", async () => {
 		// The retirement made the knowledge service the default, so a session with no
-		// `memory.backend` gets the KB verbs rather than no memory tools at all. This is
-		// the whole effect of the default flip on the tool surface: revert the default and
-		// `memory_list` disappears here.
-		expect(MemoryListTool.createIf(makeSession(Settings.isolated({})))).toBeInstanceOf(MemoryListTool);
-		// ...and `off` is still an explicit opt-out, not an absent default.
-		expect(MemoryListTool.createIf(makeSession(Settings.isolated({ "memory.backend": "off" })))).toBeNull();
+		// `memory.backend` gets the KB verbs rather than no memory tools at all — once the
+		// workspace resolves a `.memvidkb` binding. This is the whole effect of the default
+		// flip on the tool surface: revert the default and `memory_list` disappears here.
+		const workspace = TempDir.createSync("@memvidkb-default-flip-");
+		const originalToken = process.env[TOKEN_ENV];
+		try {
+			process.env[TOKEN_ENV] = TOKEN;
+			await fs.writeFile(
+				path.join(workspace.path(), ".memvidkb"),
+				JSON.stringify({
+					schema: 1,
+					baseUrl: "http://127.0.0.1:9",
+					context: "fulton",
+					tokenEnvVar: TOKEN_ENV,
+					providers: ["litellm"],
+					tracks: ["dev", "notes"],
+					consent: { discover: "on", remember: "ask", reflect: "on", share: "off" },
+				}),
+				"utf8",
+			);
+			expect(
+				MemoryListTool.createIf(makeSession(Settings.isolated({}), TEST_SESSION_ID, workspace.path())),
+			).toBeInstanceOf(MemoryListTool);
+			// ...and `off` is still an explicit opt-out, not an absent default.
+			expect(
+				MemoryListTool.createIf(
+					makeSession(Settings.isolated({ "memory.backend": "off" }), TEST_SESSION_ID, workspace.path()),
+				),
+			).toBeNull();
+		} finally {
+			if (originalToken === undefined) delete process.env[TOKEN_ENV];
+			else process.env[TOKEN_ENV] = originalToken;
+			await workspace.remove();
+		}
 	});
 
 	it("refuses retired backends through the shared memory runtime the tools and /memory use", async () => {

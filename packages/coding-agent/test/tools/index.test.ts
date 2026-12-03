@@ -478,15 +478,26 @@ describe("createTools memory backend gating", () => {
 		// The request is explicit because the default route hands discoverable built-ins to xd://;
 		// naming them keeps them callable as tools, which is what the gate is deciding.
 		const agentDir = TempDir.createSync("@memvidkb-tool-mount-");
+		const workspace = TempDir.createSync("@memvidkb-tool-mount-cwd-");
 		const originalAgentDir = getAgentDir();
+		const TOKEN_ENV = "MEMVIDKB_TOOL_ACTIVATION_TOKEN";
+		const originalToken = process.env[TOKEN_ENV];
 		try {
 			setAgentDir(agentDir.path());
+			process.env[TOKEN_ENV] = "tool-activation-test-bearer";
 			await fs.writeFile(
-				path.join(agentDir.path(), ".memvidkb"),
+				// The mount decides on the workspace's `.memvidkb` binding at the session cwd
+				// (`src/memvidkb/binding.ts`), not on a document in agentDir, which no reader
+				// looks at.
+				path.join(workspace.path(), ".memvidkb"),
 				JSON.stringify({
 					schema: 1,
 					baseUrl: "http://127.0.0.1:9",
-					tracks: { kb: { enabled: true, default: true } },
+					// The authoritative reader requires `tracks` to be a `string[]`.
+					context: "fulton",
+					tokenEnvVar: TOKEN_ENV,
+					providers: ["litellm"],
+					tracks: ["dev", "notes"],
 					consent: { discover: "on", remember: "ask", reflect: "on", share: "off" },
 				}),
 				"utf8",
@@ -496,13 +507,16 @@ describe("createTools memory backend gating", () => {
 				"autolearn.enabled": true,
 			});
 
-			const names = (await createTools(createTestSession({ settings }), ["read", ...allMemoryToolNames()])).map(
-				t => t.name,
-			);
+			const session = createTestSession({ settings });
+			session.cwd = workspace.path();
+			const names = (await createTools(session, ["read", ...allMemoryToolNames()])).map(t => t.name);
 			for (const name of allMemoryToolNames()) expect(names).toContain(name);
 		} finally {
 			setAgentDir(originalAgentDir);
+			if (originalToken === undefined) delete process.env[TOKEN_ENV];
+			else process.env[TOKEN_ENV] = originalToken;
 			await agentDir.remove();
+			await workspace.remove();
 		}
 	});
 });

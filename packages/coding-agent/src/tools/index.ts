@@ -107,6 +107,7 @@ import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMemoryBackend, isLiveMemoryBackend } from "../memory-backend/settings";
+import { hasMemvidkbBinding } from "../memvidkb/binding";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 
 export * from "../edit";
@@ -676,6 +677,12 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 	// Read once for the whole plan: the memory gates below must not straddle a settings change
 	// made while the plan is being built, and every one of them asks the same question of it.
 	const memoryBackendId = cfgMemoryBackend.get(session.settings);
+	// A `memvidkb` selection is only a memory backend for mounting purposes once the workspace
+	// resolves a `.memvidkb` binding: the setting defaults to `memvidkb`, so without this the
+	// five verbs are advertised in every session and refuse on their first call. Read once, next
+	// to the id, so the force-include and the allow-check below cannot straddle a change.
+	const memoryToolsLive =
+		isLiveMemoryBackend(memoryBackendId) && (memoryBackendId !== "memvidkb" || hasMemvidkbBinding(session.cwd));
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
@@ -753,16 +760,17 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		}
 		// Only a live backend's tools are force-included. A retired id used to appear here, which
 		// mounted `recall`/`retain`/`reflect` for a config whose every call then threw inside
-		// `resolveMemoryBackend`; `off` mounts nothing, as before. See `isLiveMemoryBackend`.
-		if (isLiveMemoryBackend(memoryBackendId)) {
+		// `resolveMemoryBackend`; `off` mounts nothing, as before, and a `memvidkb` selection with
+		// no resolvable `.memvidkb` binding mounts nothing either. See `memoryToolsLive`.
+		if (memoryToolsLive) {
 			for (const name of ["recall", "retain", "memory_search"]) {
 				if (!requestedTools.includes(name)) requestedTools.push(name);
 			}
 		}
-		if (isLiveMemoryBackend(memoryBackendId) && !requestedTools.includes("memory_edit")) {
+		if (memoryToolsLive && !requestedTools.includes("memory_edit")) {
 			requestedTools.push("memory_edit");
 		}
-		if (isLiveMemoryBackend(memoryBackendId) && !requestedTools.includes("memory_list")) {
+		if (memoryToolsLive && !requestedTools.includes("memory_list")) {
 			requestedTools.push("memory_list");
 		}
 		if (externalThinkingActive && !requestedTools.includes("think")) {
@@ -827,12 +835,12 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			);
 		}
 		if (name === "retain" || name === "recall" || name === "memory_search") {
-			return isLiveMemoryBackend(memoryBackendId);
+			return memoryToolsLive;
 		}
 		if (name === "memory_edit") {
-			return isLiveMemoryBackend(memoryBackendId);
+			return memoryToolsLive;
 		}
-		if (name === "memory_list") return isLiveMemoryBackend(memoryBackendId);
+		if (name === "memory_list") return memoryToolsLive;
 		if (name === "manage_skill")
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&

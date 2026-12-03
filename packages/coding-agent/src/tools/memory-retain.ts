@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import retainDescription from "../prompts/tools/retain.md" with { type: "text" };
 import { memvidkbBackend } from "../memvidkb/backend";
+import { hasMemvidkbBinding } from "../memvidkb/binding";
 import type { ToolSession } from ".";
 
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
@@ -92,6 +93,9 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		// refactor removes it. Re-adding `hindsight` to this list is not the fix — the mount pin
 		// in test/memory-tools.test.ts refuses that registration on purpose.
 		if (backend !== "mnemopi" && backend !== "memvidkb") return null;
+		// A `memvidkb` selection with no resolvable `.memvidkb` binding mounts a tool that can
+		// only refuse; the plan gate in `./index` makes the same call, so both routes agree.
+		if (backend === "memvidkb" && !hasMemvidkbBinding(session.cwd)) return null;
 		return new MemoryRetainTool(session);
 	}
 
