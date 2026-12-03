@@ -148,7 +148,14 @@ const MEMORY_EDIT_ORIGIN_ACTOR = "agent:omp-memory-edit";
 
 function originActorFor(input: MemoryBackendSaveInput): string {
 	const source = input.source?.trim();
-	return source && source.length > 0 ? source : SYSTEM_ORIGIN_ACTOR;
+	// `source` is caller free text — the retain and learn tools pass literals, but nothing
+	// stops a caller from naming a session id or a path — and it is stored as the record's
+	// `originActor` metadata, so it is scrubbed like every other field a write carries.
+	// `redactMemoryTextFields` lists `source` for exactly this reason. The service checks
+	// only that the value is non-empty (`require_origin_actor`,
+	// `agents/memvid-kb-rs/src/api/records/write.rs:35-43`), so nothing downstream would
+	// catch a credential here.
+	return source && source.length > 0 ? redactMemorySecrets(source) : SYSTEM_ORIGIN_ACTOR;
 }
 
 /** Cap on the title derived from a record's own text; a title labels a listing row, the body has its own field. */
@@ -1008,16 +1015,21 @@ export const memvidkbBackend = {
 		if (input.op === "update") {
 			// A supersede mints a successor and points this row at it, so the corrected text
 			// replaces the stored one wholesale — which is why it needed the read-back above.
+			// It is also a write path like `save`: the service stores `content` verbatim as
+			// the successor's frame text (`write.rs:390-397`) and records `reason` in its
+			// audit row, so both are scrubbed here. Nothing on the read path can undo a
+			// credential that reached either one.
+			const corrected = redactMemorySecrets(content);
 			const swapped = await supersedeRecord(config, {
 				track: track.value,
 				recordId: id,
-				content,
+				content: corrected,
 				originActor: MEMORY_EDIT_ORIGIN_ACTOR,
-				reason: input.reason,
+				reason: redactMemorySecrets(input.reason),
 				// One derivation, two call sites: the successor's title comes from the
 				// corrected text through the same `rememberTitle` the remember path uses,
 				// so a corrected record is never read back titled by its uuid.
-				title: rememberTitle(content),
+				title: rememberTitle(corrected),
 			});
 			if (!swapped.ok) {
 				if (swapped.error.startsWith(KNOWLEDGE_ERROR_PREFIX.notFound)) {

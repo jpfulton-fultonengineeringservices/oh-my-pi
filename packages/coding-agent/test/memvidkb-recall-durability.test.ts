@@ -26,6 +26,9 @@ const SCOPE = "memvidkb:fulton:dev";
 const FROZEN_TEXT = "## Memvid recall\n\nROLL THE GATEWAY FIRST.";
 const FRESH_SNIPPET = "A DIFFERENT BLOCK WRITTEN LATER";
 const SECRET = `ghp_${"Z".repeat(36)}`;
+/** The record an edit arm rewrites, and the stamp that proves it was read. */
+const PRIOR_ID = "prior-1";
+const PRIOR_CAPTURED_AT = "2026-11-16T04:00:00Z";
 
 type Recorded = { method: string; path: string; body: string };
 
@@ -148,6 +151,31 @@ beforeEach(async () => {
 					originActor: "fulton",
 					capturedAt: "2026-11-16T04:00:00Z",
 					derivedFrom: null,
+				});
+			}
+			// The row a destructive edit must be seen before it may be overwritten; the edit
+			// path refuses to send a supersede unless the caller proves it read this stamp.
+			if (recorded.method === "GET" && recorded.path === `/memories/dev/records/${PRIOR_ID}`) {
+				return Response.json({
+					id: PRIOR_ID,
+					track: "dev",
+					uri: `mv2://dev/records/${PRIOR_ID}`,
+					title: "Deploy",
+					tags: [],
+					text: "Roll the gateway before the router.",
+					originActor: "fulton",
+					capturedAt: PRIOR_CAPTURED_AT,
+					lastVerifiedAt: null,
+					derivedFrom: null,
+					supersededBy: null,
+				});
+			}
+			if (recorded.method === "POST" && recorded.path.endsWith("/supersede")) {
+				return Response.json({
+					priorId: PRIOR_ID,
+					newId: "succ-77",
+					priorUri: `mv2://dev/records/${PRIOR_ID}`,
+					newUri: "mv2://dev/records/succ-77",
 				});
 			}
 			return new Response("not found", { status: 404 });
@@ -344,6 +372,47 @@ describe("memvidkb write path scrubs every field it sends", () => {
 		const posted = requests.filter(recorded => recorded.method === "POST" && recorded.path.endsWith("/records"));
 		const body = JSON.parse(posted[0]?.body ?? "{}") as { tags?: string[] };
 		expect(body.tags).toEqual(["token [REDACTED]"]);
+		expect(JSON.stringify(body)).not.toContain(SECRET);
+	});
+
+	it("scrubs a credential carried in the caller-supplied source", async () => {
+		// `source` becomes the record's `originActor` metadata and the service validates it
+		// only for being non-empty (`require_origin_actor`, `write.rs:35-43`), so nothing
+		// downstream would catch a credential written here.
+		await memvidkbBackend.save!(
+			{ agentDir: temp.path(), cwd: temp.path() },
+			{ content: "Roll the gateway before the router.", source: `session ${SECRET}` },
+		);
+		const posted = requests.filter(recorded => recorded.method === "POST" && recorded.path.endsWith("/records"));
+		const body = JSON.parse(posted[0]?.body ?? "{}") as { originActor?: string };
+		expect(body.originActor).toBe("session [REDACTED]");
+		expect(JSON.stringify(body)).not.toContain(SECRET);
+	});
+});
+
+describe("memvidkb edit update scrubs the successor it mints", () => {
+	it("redacts the corrected content, its derived title, and the recorded reason", async () => {
+		// Supersede is a write path like `save`: the service stores `content` verbatim as the
+		// successor's frame text and records `reason` in its audit row, and no read-path
+		// scrub can undo a credential that reached either.
+		const corrected = `Rotate the token ${SECRET} before deploying.`;
+		const result = await memvidkbBackend.edit!(
+			{ agentDir: temp.path(), cwd: temp.path() },
+			{
+				op: "update",
+				id: PRIOR_ID,
+				content: corrected,
+				reason: `correcting a leak of ${SECRET}`,
+				expectedCapturedAt: PRIOR_CAPTURED_AT,
+			},
+		);
+		expect(result.status).toBe("updated");
+		const posted = requests.filter(recorded => recorded.method === "POST" && recorded.path.endsWith("/supersede"));
+		expect(posted).toHaveLength(1);
+		const body = JSON.parse(posted[0]?.body ?? "{}") as { content?: string; reason?: string; title?: string };
+		expect(body.content).toBe("Rotate the token [REDACTED] before deploying.");
+		expect(body.reason).toBe("correcting a leak of [REDACTED]");
+		expect(body.title).toBe("Rotate the token [REDACTED] before deploying.");
 		expect(JSON.stringify(body)).not.toContain(SECRET);
 	});
 });
