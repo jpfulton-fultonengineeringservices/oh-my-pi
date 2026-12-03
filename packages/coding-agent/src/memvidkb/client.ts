@@ -126,19 +126,26 @@ function clipDetail(text: string, token: string): string {
 	return sanitizeText(truncate(scrubbed, MAX_DETAIL_CHARS));
 }
 
+/** One error body, rendered: the bounded detail text, and the `error.code` it carried. */
+type ServiceBody = { readonly detail: string; readonly code: string | undefined };
+
 // Renders the service's `{"error":{"code","message"}}` envelope, or clipped raw text,
 // with the bearer scrubbed out and every control character stripped: this is
-// service-controlled text destined for the model.
-function describeBody(raw: string, token: string): string {
+// service-controlled text destined for the model. The envelope's own `code` is carried
+// out separately because HTTP 409 covers four unrelated store states
+// (`file_locked`, `capability_unavailable`, `lex_index_incomplete`, `index_unusable`)
+// and only that code tells them apart — see {@link conflictReason}.
+function describeBody(raw: string, token: string): ServiceBody {
 	const trimmed = raw.trim();
-	if (!trimmed) return "(empty response body)";
+	if (!trimmed) return { detail: "(empty response body)", code: undefined };
 	let detail = trimmed;
+	let code: string | undefined;
 	const parsed = parseJson(trimmed);
 	const envelope = parsed.ok ? asRecord(parsed.value) : null;
 	if (envelope) {
 		const body = asRecord(envelope.error);
 		if (body) {
-			const code = stringProperty(body, "code");
+			code = stringProperty(body, "code");
 			const message = stringProperty(body, "message");
 			if (code && message) detail = `${code}: ${message}`;
 			else detail = message ?? code ?? trimmed;
@@ -146,7 +153,7 @@ function describeBody(raw: string, token: string): string {
 			detail = stringProperty(envelope, "error") ?? trimmed;
 		}
 	}
-	return clipDetail(detail, token);
+	return { detail: clipDetail(detail, token), code };
 }
 
 // Outage honesty: an unreachable read is never an empty answer, and an unreachable write
@@ -157,12 +164,50 @@ function outageTail(write: boolean | undefined): string {
 		: " This is a retrieval outage, not a zero-result answer.";
 }
 
+/**
+ * Why the service refused, said in its own terms, for each HTTP 409 code it emits.
+ *
+ * 409 is not one condition (`src/error/response.rs:32,39,62`): `file_locked` means a live
+ * record already owns the id or the prior record is already superseded;
+ * `capability_unavailable` means the store never enabled the index the requested mode
+ * needs; `lex_index_incomplete` and `index_unusable` mean the index is present but
+ * cannot be trusted. Reporting all four as "locked" sent an operator hunting a
+ * concurrent writer when the fix was to enable or repair an index.
+ */
+const CONFLICT_REASONS: Readonly<Record<string, string>> = {
+	file_locked: "the target is locked or already carries a successor",
+	capability_unavailable: "the store does not provide a capability this request needs",
+	lex_index_incomplete: "the store's lexical index is present but cannot serve",
+	index_unusable: "the store's index is present but cannot be trusted to answer",
+};
+
+// A 409 whose body carries no code is reported as a plain conflict, never guessed at:
+// "locked" is a claim about a concurrent writer this client cannot make on the
+// service's behalf. The code is sanitized and bearer-redacted because it is
+// service-controlled text on its way to the model, and it is interpolated outside the
+// detail's own redaction — a service echoing the token in a code would otherwise carry
+// it straight out.
+function conflictReason(code: string | undefined, token: string): { readonly label: string; readonly reason: string } {
+	if (code === undefined) {
+		return {
+			label: "conflict",
+			reason: "the store's current state refuses this request and the service sent no conflict code",
+		};
+	}
+	const label = sanitizeText(redactToken(code, token));
+	return {
+		label,
+		reason: CONFLICT_REASONS[label] ?? "the store refused this request and only its own code names why",
+	};
+}
+
 function statusFailure(
 	endpoint: MemvidkbEndpoint,
 	request: MemvidkbRequest,
 	subject: string,
 	status: number,
 	detail: string,
+	code: string | undefined,
 ): string {
 	const where = `${request.method} ${request.path} for ${subject} against ${endpoint.baseUrl}`;
 	if (status === 401) {
@@ -181,10 +226,8 @@ function statusFailure(
 		return `${KNOWLEDGE_ERROR_PREFIX.unavailable}${where} was rejected as invalid (400 validation): ${detail}`;
 	}
 	if (status === 409) {
-		return (
-			`${KNOWLEDGE_ERROR_PREFIX.unavailable}${where} was refused because the target is locked or ` +
-			`already carries a successor (409 file_locked): ${detail}`
-		);
+		const conflict = conflictReason(code, endpoint.token.trim());
+		return `${KNOWLEDGE_ERROR_PREFIX.unavailable}${where} was refused because ${conflict.reason} (409 ${conflict.label}): ${detail}`;
 	}
 	if (status === 429 || status >= 500) {
 		return `${KNOWLEDGE_ERROR_PREFIX.unreachable}${where} failed with HTTP ${String(status)}: ${detail}.${outageTail(request.write)}`;
@@ -237,11 +280,12 @@ async function performCall(
 
 	const raw = await response.text();
 	if (!response.ok) {
+		// Scrub with the bearer that actually went out, so a service echoing it back is
+		// redacted even when the env value carried padding.
+		const body = describeBody(raw, bearer.value);
 		return {
 			ok: false,
-			// Scrub with the bearer that actually went out, so a service echoing it back is
-			// redacted even when the env value carried padding.
-			error: statusFailure(endpoint, request, subject, response.status, describeBody(raw, bearer.value)),
+			error: statusFailure(endpoint, request, subject, response.status, body.detail, body.code),
 		};
 	}
 	return { ok: true, status: response.status, raw };
