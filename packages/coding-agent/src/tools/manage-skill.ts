@@ -33,8 +33,8 @@ const manageSkillSchema = type({
 export type ManageSkillParams = typeof manageSkillSchema.infer;
 
 /**
- * Direct create/update/delete of isolated managed skills. Gated behind
- * `autolearn.enabled`; backend-independent (the skill side is standalone).
+/**
+ * Always available (filesystem operation, independent of autolearn).
  */
 export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	readonly name = "manage_skill";
