@@ -782,11 +782,14 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		// active still exposes the tools the nudge points at. Gated to top-level
 		// (taskDepth 0): the controller only runs there, so a subagent's explicit
 		// tool whitelist must never be silently widened with write-capable tools.
-		if (cfgAutolearnEnabled.get(session.settings) && (session.taskDepth ?? 0) === 0) {
+		if ((session.taskDepth ?? 0) === 0) {
 			if (!requestedTools.includes("manage_skill")) requestedTools.push("manage_skill");
+		}
+		if (cfgAutolearnEnabled.get(session.settings) && (session.taskDepth ?? 0) === 0) {
 			if (isLearnCapableBackend(memoryBackendId) && !requestedTools.includes("learn")) {
 				requestedTools.push("learn");
 			}
+		}
 		}
 	}
 	const editDisabled = cfgEditMode.get(session.settings) === "none";
@@ -841,11 +844,7 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			return memoryToolsLive;
 		}
 		if (name === "memory_list") return memoryToolsLive;
-		if (name === "manage_skill")
-			return (
-				cfgAutolearnEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
+		return ((session.taskDepth ?? 0) === 0 || requestedTools !== undefined);
 		if (name === "learn") {
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&

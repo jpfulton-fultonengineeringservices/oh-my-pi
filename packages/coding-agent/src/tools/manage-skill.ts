@@ -50,7 +50,6 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	constructor(private readonly refreshSkills?: () => Promise<void>) {}
 
 	static createIf(session: ToolSession): ManageSkillTool | null {
-		if (!cfgAutolearnEnabled.get(session.settings)) return null;
 		return new ManageSkillTool(session.refreshSkills);
 	}
 
