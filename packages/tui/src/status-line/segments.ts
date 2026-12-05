@@ -791,6 +791,39 @@ const tokenRateSegment: StatusLineSegment = {
 
 /** Billing summary for the `cost` segment, or undefined when there is nothing to bill. */
 function costSummary(ctx: SegmentContext): string | undefined {
+	// Focused subagent view: skip the main tree snapshot.
+	const focused = ctx.focusedAgentId !== undefined && ctx.focusedAgentId !== "";
+	if (!focused) {
+		// Use the session tree snapshot as the single authority.
+		if (ctx.treeMainCost !== undefined) {
+			const mainCost = ctx.treeMainCost;
+			const childrenCost = ctx.treeChildrenCost ?? 0;
+			const advisorCost = ctx.treeAdvisorCost ?? 0;
+			const state = ctx.session.state;
+			const pricingPeriod = state.model?.cost
+				? getTimeBasedPricingPeriod(state.model.cost, ctx.now?.getTime())
+				: undefined;
+			const usingSubscription = state.model
+				? (ctx.session.modelRegistry?.isUsingSubscription(state.model) ?? false)
+				: false;
+			const advisorUsingSub = ctx.session.isAdvisorUsingSubscription?.() ?? false;
+			const billing = formatBillingSummary(
+				{
+					cost: mainCost,
+					subagentCost: childrenCost,
+					usingSubscription,
+					premiumRequests: ctx.usageStats.premiumRequests,
+					fractionDigits: 2,
+					pricingPeriod,
+					advisor: advisorCost ? { cost: advisorCost, usingSubscription: advisorUsingSub } : undefined,
+				},
+				theme,
+			);
+			if (!billing) return undefined;
+			return ctx.treeComplete === false ? `\u2265 ${billing}` : billing;
+		}
+	}
+
 	const { cost, premiumRequests } = ctx.usageStats;
 	// `cost` folds in completed task results; show the session's own spend and
 	// the subagent tree separately. The hub-projected tree total also covers

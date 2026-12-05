@@ -142,7 +142,8 @@ import type { AgentHubRegistry } from "@oh-my-pi/pi-tui/overlays/agent-hub-types
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { sumSubagentTreeCost } from "./agent-hub-runtime";
+import type { SessionTreeUsage } from "../extensibility/extensions/types";
+import { getSessionTreeUsage, sumSubagentTreeCost } from "./agent-hub-runtime";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -2087,6 +2088,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#subagentHudKey = "";
 	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
 	#subagentCostHydratedRoot?: string;
+	/** Epoch counter for session tree usage snapshots; incremented on each change. */
+	#sessionTreeEpoch = 0;
 	#mcpStatusOrder: string[] = [];
 	#mcpPendingServers = new Set<string>();
 	#mcpConnectedServers = new Set<string>();
@@ -4829,6 +4832,30 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
+	 * Tree-shaped usage snapshot for the current session tree, or undefined when
+	 * the host does not support it (collab guest, pre-init).
+	 */
+	getSessionTreeUsage(): SessionTreeUsage | undefined {
+		if (this.collabGuest) return undefined;
+		const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
+		this.#hydratePersistedSubagentCosts(rootSessionFile);
+		return getSessionTreeUsage({
+			refs: AgentRegistry.global().list(),
+			observers: this.#observerRegistry,
+			rootSessionFile,
+			sessionCosts: this.#subagentSessionCosts,
+			mainSessionManager: this.sessionManager,
+			mainAdvisorCost: this.session.getAdvisorCost(),
+			epoch: this.#sessionTreeEpoch,
+		});
+	}
+
+	/** Bump the session tree epoch, signalling consumers to re-read the snapshot. */
+	bumpSessionTreeEpoch(): void {
+		this.#sessionTreeEpoch++;
+	}
+
+	/**
 	 * Refresh the running-subagents status badge from the active local or collab
 	 * registry, and the cost segment's subagent-tree spend (local sessions only:
 	 * a collab guest's registry mirrors host transcripts outside this root).
@@ -4839,6 +4866,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
 			this.#agentRegistryUnsubscribe = registry.onChange(() => {
+				this.bumpSessionTreeEpoch();
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync();
@@ -4862,7 +4890,34 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
-		const changed = agentsChanged || costChanged || inspectableChanged;
+		// Pipe the session tree snapshot aggregates to the status line
+		let treeChanged = false;
+		if (!this.collabGuest) {
+			const treeUsage = this.getSessionTreeUsage();
+			if (treeUsage) {
+				let mainCost = 0;
+				let childrenCost = 0;
+				let advisorCost = 0;
+				for (const node of treeUsage.nodes) {
+					if (node.directCost === undefined) continue;
+					if (node.kind === "main") {
+						mainCost += node.directCost;
+					} else if (node.kind === "child") {
+						childrenCost += node.directCost;
+					} else if (node.kind === "advisor") {
+						if (node.parentId === MAIN_AGENT_ID || node.parentId === undefined) advisorCost += node.directCost;
+						else childrenCost += node.directCost; // child advisor folds into children
+					}
+				}
+				treeChanged = this.statusLine.setSessionTreeUsage({
+					mainCost,
+					childrenCost,
+					advisorCost,
+					complete: treeUsage.complete,
+				});
+			}
+		}
+		const changed = agentsChanged || costChanged || treeChanged || inspectableChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
 	}

@@ -160,6 +160,14 @@ export interface SegmentContext {
 	 * from the Agent Hub projection; 0 while a subagent is focused or unknown.
 	 */
 	subagentTreeCost?: number;
+	/** Main session direct cost from the tree snapshot, or undefined when absent. */
+	treeMainCost?: number;
+	/** Children total cost from the tree snapshot. */
+	treeChildrenCost?: number;
+	/** Root advisor total cost from the tree snapshot. */
+	treeAdvisorCost?: number;
+	/** True when the tree snapshot is complete (every node cost available). */
+	treeComplete?: boolean;
 	/**
 	 * Active processing time accumulated this session, in ms — the union of
 	 * every `agent_start`→`agent_end` window plus the currently-streaming

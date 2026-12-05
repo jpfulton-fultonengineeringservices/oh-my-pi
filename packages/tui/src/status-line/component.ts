@@ -761,6 +761,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#subagentCount: number = 0;
 	#runningSubagentIds = new Set<string>();
 	#subagentTreeCost = 0;
+	#treeMainCost: number | undefined;
+	#treeChildrenCost: number | undefined;
+	#treeAdvisorCost: number | undefined;
+	#treeComplete: boolean | undefined;
 	#pinnedSessionIds = new Set<string>();
 	/**
 	 * Active-processing accounting for the `time_spent` segment, keyed per
@@ -1054,6 +1058,29 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	 * The status line now intentionally shows only the active count.
 	 */
 	setSubagentHubHint(_hint: string | undefined): void {}
+
+	/** Precomputed aggregates from the session tree usage snapshot. */
+	setSessionTreeUsage(usage: {
+		mainCost: number | undefined;
+		childrenCost: number | undefined;
+		advisorCost: number | undefined;
+		complete: boolean;
+	}): boolean {
+		if (
+			this.#treeMainCost === usage.mainCost &&
+			this.#treeChildrenCost === usage.childrenCost &&
+			this.#treeAdvisorCost === usage.advisorCost &&
+			this.#treeComplete === usage.complete
+		) {
+			return false;
+		}
+		this.#treeMainCost = usage.mainCost;
+		this.#treeChildrenCost = usage.childrenCost;
+		this.#treeAdvisorCost = usage.advisorCost;
+		this.#treeComplete = usage.complete;
+		this.#invalidateStatusLineRenderCache();
+		return true;
+	}
 
 	/** Active subagent count as currently displayed (collab state mirroring). */
 	get subagentCount(): number {
@@ -2737,6 +2764,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			// The tree total describes the main session; a focused subagent's
 			// view falls back to its own completed task results.
 			subagentTreeCost: this.#focusedAgentId ? 0 : this.#subagentTreeCost,
+			treeMainCost: this.#focusedAgentId ? undefined : this.#treeMainCost,
+			treeChildrenCost: this.#focusedAgentId ? undefined : this.#treeChildrenCost,
+			treeAdvisorCost: this.#focusedAgentId ? undefined : this.#treeAdvisorCost,
+			treeComplete: this.#focusedAgentId ? undefined : this.#treeComplete,
 			activeMs: this.getActiveMs(),
 			turnElapsedMs,
 			now: new Date(nowMs),

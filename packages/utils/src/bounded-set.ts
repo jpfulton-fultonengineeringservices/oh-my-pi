@@ -43,6 +43,11 @@ export class BoundedSet {
 		return this.#values.has(value);
 	}
 
+	/** Refresh the insertion position of `value` to the newest, like an LRU cache hit. No-op when absent. */
+	touch(value: string): void {
+		if (this.#values.delete(value)) this.#values.add(value);
+	}
+
 	/** Removes one member; returns whether it was present. */
 	delete(value: string): boolean {
 		return this.#values.delete(value);

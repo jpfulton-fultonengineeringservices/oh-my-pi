@@ -12,6 +12,8 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import type { UsageStatistics } from "../session/session-entries";
+import type { SessionTreeUsage, SessionTreeUsageNode } from "../extensibility/extensions/types";
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
 export const agentTranscriptSource: AgentTranscriptSource = {
@@ -103,4 +105,179 @@ export function sumSubagentTreeCost(args: {
 		if (observed) observedById.set(ref.id, observed);
 	}
 	return aggregateCost({ rows, observedById, sessionCosts });
+}
+
+/** Read the direct cost from a live session handle: cost - subagentCost. */
+function readLiveDirectCost(
+	usage: UsageStatistics,
+): { cost: number; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } } | undefined {
+	const direct = usage.cost - usage.subagentCost;
+	if (!Number.isFinite(direct) || direct < 0) return undefined;
+	return {
+		cost: direct,
+		tokens: {
+			input: usage.input,
+			output: usage.output,
+			cacheRead: usage.cacheRead,
+			cacheWrite: usage.cacheWrite,
+		},
+	};
+}
+
+/**
+ * Build a tree-shaped usage snapshot for the full session tree (root + children + advisors).
+ *
+ * This is the single authority for tree cost. Callers must not maintain their own
+ * cost accumulators alongside this; the gateway feed is metadata-only.
+ */
+export function getSessionTreeUsage(args: {
+	refs: readonly AgentRef[];
+	observers: SessionObserverRegistry;
+	rootSessionFile: string | undefined;
+	sessionCosts: WeakMap<object, AgentCostSnapshot>;
+	mainSessionManager: {
+		getUsageStatistics(): UsageStatistics;
+		getSessionId(): string;
+		getSessionFile(): string | undefined;
+	};
+	mainAdvisorCost: number;
+	epoch: number;
+}): SessionTreeUsage {
+	const { refs, observers, rootSessionFile, sessionCosts, mainSessionManager, mainAdvisorCost, epoch } = args;
+	const nodes: SessionTreeUsageNode[] = [];
+	const seenSessionFiles = new Set<string>();
+	let complete = true;
+
+	// --- Main session node ---
+	const mainUsage = mainSessionManager.getUsageStatistics();
+	const mainDirect = readLiveDirectCost(mainUsage);
+	const rootSessionId = mainSessionManager.getSessionId();
+	const rootSessionFileResolved = mainSessionManager.getSessionFile();
+	nodes.push({
+		id: MAIN_AGENT_ID,
+		parentId: undefined,
+		kind: "main",
+		directCost: mainDirect?.cost,
+		directTokens: mainDirect?.tokens,
+		live: true,
+	});
+	if (!mainDirect) complete = false;
+	if (rootSessionFileResolved) seenSessionFiles.add(rootSessionFileResolved);
+
+	// --- Child nodes (subagents) ---
+	for (const ref of refs) {
+		if (ref.id === MAIN_AGENT_ID) continue;
+		if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) continue;
+		const observed = observers.getSession(ref.id);
+		const inTree = ref.sessionFile
+			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+			: observed !== undefined;
+		if (!inTree) continue;
+		// Dedupe by sessionFile
+		if (ref.sessionFile && seenSessionFiles.has(ref.sessionFile)) continue;
+		if (ref.sessionFile) seenSessionFiles.add(ref.sessionFile);
+
+		let directCost: number | undefined;
+		let directTokens: SessionTreeUsageNode["directTokens"] | undefined;
+		let live = ref.session !== null;
+
+		if (observed) {
+			// Live child — read direct cost from the ref's session handle.
+			// Observability is evidence of liveness; the actual handle is on ref.session.
+			const handle = ref.session;
+			if (handle?.sessionManager) {
+				const usage = handle.sessionManager.getUsageStatistics();
+				const d = readLiveDirectCost(usage);
+				if (d) {
+					directCost = d.cost;
+					directTokens = d.tokens;
+				}
+			}
+		}
+		if (directCost === undefined) {
+			// Fall back to cached or persisted history cost
+			const cached = sessionCosts.get(ref);
+			if (cached?.cost !== undefined) {
+				directCost = cached.cost;
+			} else if (ref.history?.directCost !== undefined) {
+				directCost = ref.history.directCost;
+				live = false;
+			}
+		}
+		if (directCost === undefined) complete = false;
+
+		nodes.push({
+			id: ref.id,
+			parentId: ref.parentId,
+			kind: ref.kind === "advisor" ? "advisor" : "child",
+			directCost,
+			directTokens,
+			live,
+		});
+	}
+
+	// --- Advisor nodes ---
+	// Root-level advisors (parentId === undefined or MAIN_AGENT_ID)
+	const advisorIds = new Set<string>();
+	for (const ref of refs) {
+		if (ref.id === MAIN_AGENT_ID) continue;
+		if (ref.kind !== "advisor") continue;
+		const parentIsRoot = !ref.parentId || ref.parentId === MAIN_AGENT_ID;
+		if (!parentIsRoot) continue; // Child advisors are folded into their owning child's cost
+		// Skip if this advisor's sessionFile was already counted
+		if (ref.sessionFile && seenSessionFiles.has(ref.sessionFile)) continue;
+		if (ref.sessionFile) seenSessionFiles.add(ref.sessionFile);
+		if (advisorIds.has(ref.id)) continue;
+		advisorIds.add(ref.id);
+
+		let directCost: number | undefined;
+		let live = ref.session !== null;
+
+		if (live && ref.session) {
+			const usage = ref.session.sessionManager.getUsageStatistics();
+			const d = readLiveDirectCost(usage);
+			if (d) directCost = d.cost;
+		}
+		if (directCost === undefined) {
+			const cached = sessionCosts.get(ref);
+			if (cached?.cost !== undefined) {
+				directCost = cached.cost;
+			} else if (ref.history?.directCost !== undefined) {
+				directCost = ref.history.directCost;
+				live = false;
+			}
+		}
+		// Also check main session advisor cost if no ref-based advisor was found for the root
+		if (directCost === undefined && ref.id === `${MAIN_AGENT_ID}/advisor` && mainAdvisorCost > 0) {
+			directCost = mainAdvisorCost;
+		}
+		if (directCost === undefined) complete = false;
+
+		nodes.push({
+			id: ref.id,
+			parentId: ref.parentId ?? MAIN_AGENT_ID,
+			kind: "advisor",
+			directCost,
+			live,
+		});
+	}
+
+	// If no root advisor ref was found in the registry but mainAdvisorCost > 0, emit a synthetic node
+	if (advisorIds.size === 0 && mainAdvisorCost > 0) {
+		nodes.push({
+			id: `${MAIN_AGENT_ID}/advisor`,
+			parentId: MAIN_AGENT_ID,
+			kind: "advisor",
+			directCost: mainAdvisorCost,
+			live: true,
+		});
+	}
+
+	return {
+		rootSessionId,
+		rootSessionFile: rootSessionFileResolved,
+		epoch,
+		complete,
+		nodes,
+	};
 }
