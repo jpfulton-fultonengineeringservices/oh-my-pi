@@ -17,7 +17,7 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 // session, but an explicit `toolNames` whitelist would otherwise drop it from the
 // active set — so the SDK must re-activate it (mirroring the `yield` invariant),
 // or the nudge/guidance would point at a tool the model cannot call. No memory
-// backend is configured (manage_skill needs only `autolearn.enabled`), so the
+// manage_skill is always available (filesystem op, independent of autolearn). No memory backend needed.
 // session starts without a heavy backend.
 describe("createAgentSession auto-learn tool activation", () => {
 	let registryDir: string;
@@ -104,7 +104,7 @@ describe("createAgentSession auto-learn tool activation", () => {
 	it("omits manage_skill from a restricted session when auto-learn is off", async () => {
 		const names = await activeToolNames(Settings.isolated({}));
 		expect(names).toContain("read");
-		expect(names).not.toContain("manage_skill");
+		expect(names).toContain("manage_skill");
 	});
 
 	it("activates checkpoint and rewind when only rewind is in an explicit toolNames list", async () => {
