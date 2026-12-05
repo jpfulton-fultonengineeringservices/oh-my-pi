@@ -24,13 +24,13 @@ function makeSession(settingsOverrides: Record<string, unknown> = {}, extra: Par
 }
 
 describe("autolearn tool gating", () => {
-	it("offers neither tool by default (autolearn disabled)", async () => {
+	it("offers manage_skill but not learn by default", async () => {
 		const names = (await createTools(makeSession())).map(t => t.name);
+		expect(names).toContain("manage_skill");
 		expect(names).not.toContain("learn");
-		expect(names).not.toContain("manage_skill");
 	});
 
-	it("offers manage_skill but not learn when enabled with no memory backend", async () => {
+	it("learn still gated on autolearn enabled and capable backend", async () => {
 		const names = (await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "off" }))).map(
 			t => t.name,
 		);

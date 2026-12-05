@@ -790,7 +790,6 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 				requestedTools.push("learn");
 			}
 		}
-		}
 	}
 	const editDisabled = cfgEditMode.get(session.settings) === "none";
 	const isToolAllowed = (name: string) => {
@@ -844,7 +843,7 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			return memoryToolsLive;
 		}
 		if (name === "memory_list") return memoryToolsLive;
-		return ((session.taskDepth ?? 0) === 0 || requestedTools !== undefined);
+		if (name === "manage_skill") return (session.taskDepth ?? 0) === 0 || requestedTools !== undefined;
 		if (name === "learn") {
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
