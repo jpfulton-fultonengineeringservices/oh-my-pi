@@ -101,7 +101,7 @@ describe("createAgentSession auto-learn tool activation", () => {
 		}
 	});
 
-	it("omits manage_skill from a restricted session when auto-learn is off", async () => {
+	it("includes manage_skill even without autolearn enabled", async () => {
 		const names = await activeToolNames(Settings.isolated({}));
 		expect(names).toContain("read");
 		expect(names).toContain("manage_skill");
