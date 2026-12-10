@@ -231,12 +231,16 @@ export function getSessionTreeUsage(args: {
 		advisorIds.add(ref.id);
 
 		let directCost: number | undefined;
+		let directTokens: SessionTreeUsageNode["directTokens"] | undefined;
 		let live = ref.session !== null;
 
 		if (live && ref.session) {
 			const usage = ref.session.sessionManager.getUsageStatistics();
 			const d = readLiveDirectCost(usage);
-			if (d) directCost = d.cost;
+			if (d) {
+				directCost = d.cost;
+				directTokens = d.tokens;
+			}
 		}
 		if (directCost === undefined) {
 			const cached = sessionCosts.get(ref);
@@ -258,6 +262,7 @@ export function getSessionTreeUsage(args: {
 			parentId: ref.parentId ?? MAIN_AGENT_ID,
 			kind: "advisor",
 			directCost,
+			directTokens,
 			live,
 		});
 	}
