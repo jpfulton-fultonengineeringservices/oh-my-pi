@@ -21,6 +21,11 @@ interface CostCtxOptions {
 	usingSubscription?: boolean;
 	premiumRequests?: number;
 	onAdvisorSubscriptionProbe: () => void;
+	treeMainCost?: number;
+	treeChildrenCost?: number;
+	treeAdvisorCost?: number;
+	treeComplete?: boolean;
+	focusedAgentId?: string;
 }
 
 function costCtx(options: CostCtxOptions): SegmentContext {
@@ -37,6 +42,11 @@ function costCtx(options: CostCtxOptions): SegmentContext {
 			tokensPerSecond: null,
 		},
 		subagentTreeCost: options.subagentTreeCost,
+		treeMainCost: options.treeMainCost,
+		treeChildrenCost: options.treeChildrenCost,
+		treeAdvisorCost: options.treeAdvisorCost,
+		treeComplete: options.treeComplete,
+		focusedAgentId: options.focusedAgentId,
 		session: {
 			state: { model: options.model },
 			getAdvisorCost: () => options.advisorCost ?? 0,
@@ -48,6 +58,9 @@ function costCtx(options: CostCtxOptions): SegmentContext {
 		},
 	} as unknown as SegmentContext;
 }
+
+const baseCtx = costCtx({ onAdvisorSubscriptionProbe: () => {} });
+const strip = (s: { content: string }) => stripVTControlCharacters(s.content);
 
 describe("cost status-line segment", () => {
 	// Regression for #10129: the advisor-subscription probe walks the full model
@@ -156,5 +169,46 @@ describe("cost status-line segment", () => {
 		// Differently billed advisor spend keeps its own unit.
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		expect(render({ cost: 0.42, advisorCost: 0.08, usingSubscription: true, model })).toMatch(/\$0\.08/);
+	});
+
+	it("uses the tree snapshot when available, showing main children and advisor aggregates", () => {
+		const rendered = renderSegment("cost", {
+			...baseCtx,
+			treeMainCost: 1.0,
+			treeChildrenCost: 2.0,
+			treeAdvisorCost: 0.4,
+			treeComplete: true,
+		});
+		expect(stripVTControlCharacters(rendered.content)).toMatch(/\+ 👁 0\.40/);
+	});
+
+	it("prefixes with ≥ when the tree snapshot is incomplete", () => {
+		const rendered = renderSegment("cost", {
+			...baseCtx,
+			treeMainCost: 0.5,
+			treeChildrenCost: 1.5,
+			treeComplete: false,
+		});
+		expect(stripVTControlCharacters(rendered.content)).toMatch(/≥/);
+	});
+
+	it("skips the tree snapshot when a subagent is focused", () => {
+		const rendered = renderSegment("cost", {
+			...baseCtx,
+			focusedAgentId: "Sub1",
+			treeMainCost: 10.0,
+			treeChildrenCost: 20.0,
+		});
+		// Focused view should not show the main tree's $30 — falls through to legacy path which returns empty
+		expect(stripVTControlCharacters(rendered.content)).toBe("");
+	});
+
+	it("falls through to legacy arithmetic when tree snapshot is absent", () => {
+		const rendered = renderSegment(
+			"cost",
+			costCtx({ onAdvisorSubscriptionProbe: () => {}, cost: 1.5, subagentCost: 0.5, subagentTreeCost: 0.6 }),
+		);
+		const cleaned = stripVTControlCharacters(rendered.content);
+		expect(cleaned).not.toMatch(/tree unavailable/);
 	});
 });
