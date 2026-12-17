@@ -137,6 +137,14 @@ export interface StatusFacts {
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
+	/** Main session direct cost from the tree snapshot, or undefined when absent. */
+	readonly treeMainCost?: number;
+	/** Children total cost from the tree snapshot. */
+	readonly treeChildrenCost?: number;
+	/** Root advisor total cost from the tree snapshot. */
+	readonly treeAdvisorCost?: number;
+	/** True when the tree snapshot is complete (every node cost available). */
+	readonly treeComplete?: boolean;
 	/** Spend the session held when it was forked: the cost segment counts from zero above it. */
 	readonly forkBaseline?: SessionSpend;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };

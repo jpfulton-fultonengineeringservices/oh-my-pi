@@ -6,10 +6,7 @@ import { type } from "@oh-my-pi/omptype";
 import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetActiveSkillsForTests, type Skill, setActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import type { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { ManageSkillTool } from "@oh-my-pi/pi-coding-agent/tools/manage-skill";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
@@ -27,28 +24,94 @@ function makeSession(settingsOverrides: Record<string, unknown> = {}, extra: Par
 }
 
 describe("autolearn tool gating", () => {
-	const autolearnTools = new Set(["learn", "manage_skill"]);
-	const both = ["learn", "manage_skill"];
-	const cases: { name: string; memory?: string; depth?: number; names?: string[]; expected: string[] }[] = [
-		{ name: "disabled", expected: [] },
-		{ name: "no memory", memory: "off", expected: ["manage_skill"] },
-		{ name: "mnemopi", memory: "mnemopi", expected: both },
-		{ name: "local", memory: "local", expected: both },
-		{ name: "narrow main session", memory: "mnemopi", names: ["read"], expected: both },
-		{ name: "narrow without memory", memory: "off", names: ["read"], expected: ["manage_skill"] },
-		{ name: "narrow with local memory", memory: "local", names: ["read"], expected: both },
-		{ name: "subagent discovery", memory: "mnemopi", depth: 1, expected: [] },
-		{ name: "subagent whitelist", memory: "mnemopi", depth: 1, names: ["read"], expected: [] },
-		{ name: "explicit subagent tools", memory: "mnemopi", depth: 1, names: both, expected: both },
-	];
-	it.each(cases)("offers the right tools for $name", async ({ memory, names, depth, expected }) => {
-		const settings = memory ? { "autolearn.enabled": true, "memory.backend": memory } : {};
-		const tools = await createTools(makeSession(settings, { taskDepth: depth }), names);
-		const available = tools
-			.filter(tool => autolearnTools.has(tool.name))
-			.sort((a, b) => a.name.localeCompare(b.name));
-		expect(available.map(tool => tool.name)).toEqual(expected);
-		for (const tool of available) expect(tool.loadMode).toBe("essential");
+	it("offers manage_skill but not learn by default", async () => {
+		const names = (await createTools(makeSession())).map(t => t.name);
+		expect(names).toContain("manage_skill");
+		expect(names).not.toContain("learn");
+	});
+
+	it("learn still gated on autolearn enabled and capable backend", async () => {
+		const names = (await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "off" }))).map(
+			t => t.name,
+		);
+		expect(names).toContain("manage_skill");
+		expect(names).not.toContain("learn");
+	});
+
+	it("offers both tools, marked essential, when enabled with a live backend", async () => {
+		const tools = await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "memvidkb" }));
+		const learn = tools.find(t => t.name === "learn");
+		const manage = tools.find(t => t.name === "manage_skill");
+		expect(learn).toBeDefined();
+		expect(manage).toBeDefined();
+		// loadMode "essential" is what keeps them active under tools.discoveryMode "all".
+		expect(learn?.loadMode).toBe("essential");
+		expect(manage?.loadMode).toBe("essential");
+	});
+
+	it("force-includes the tools into an explicit restricted toolNames list", async () => {
+		// A session created with autolearn on but a narrow tool list still gets the
+		// controller/guidance, so the tools the nudge points at must be present.
+		const withBackend = (
+			await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "memvidkb" }), ["read"])
+		).map(t => t.name);
+		expect(withBackend).toContain("manage_skill");
+		expect(withBackend).toContain("learn");
+
+		const noBackend = (
+			await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "off" }), ["read"])
+		).map(t => t.name);
+		expect(noBackend).toContain("manage_skill");
+		expect(noBackend).not.toContain("learn");
+	});
+
+	it("excludes the tools from a subagent when not in the explicit list", async () => {
+		// taskDepth > 0: the controller never runs here, so a subagent's explicit
+		// whitelist must not be silently widened with write-capable tools.
+		const sub = (
+			await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "memvidkb" }, { taskDepth: 1 }), [
+				"read",
+			])
+		).map(t => t.name);
+		expect(sub).not.toContain("manage_skill");
+		expect(sub).not.toContain("learn");
+
+		// Nor via discovery (no explicit list) at depth.
+		const subDiscovered = (
+			await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "memvidkb" }, { taskDepth: 1 }))
+		).map(t => t.name);
+		expect(subDiscovered).not.toContain("manage_skill");
+		expect(subDiscovered).not.toContain("learn");
+	});
+
+	it("allows the tools in a subagent when explicitly requested in toolNames", async () => {
+		// Frontmatter tools: list overrides the taskDepth gate.
+		const sub = (
+			await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": "memvidkb" }, { taskDepth: 1 }), [
+				"manage_skill",
+				"learn",
+			])
+		).map(t => t.name);
+		expect(sub).toContain("manage_skill");
+		expect(sub).toContain("learn");
+	});
+
+	it("offers no learn for a retired id, even force-included", async () => {
+		// The retired ids are still real `MemoryBackendId` values, so a stale config must mount
+		// nothing. `createIf` and both `createTools` gates read `LEARN_CAPABLE_BACKENDS`, which
+		// holds only `memvidkb`: widen that list and this arm reddens.
+		for (const retired of ["local", "mnemopi", "hindsight"] as const) {
+			const names = (await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": retired }))).map(
+				t => t.name,
+			);
+			expect(names).not.toContain("learn");
+			// `manage_skill` needs only `autolearn.enabled`, so it still mounts.
+			expect(names).toContain("manage_skill");
+			const restricted = (
+				await createTools(makeSession({ "autolearn.enabled": true, "memory.backend": retired }), ["read"])
+			).map(t => t.name);
+			expect(restricted).not.toContain("learn");
+		}
 	});
 });
 
@@ -129,114 +192,5 @@ describe("manage_skill execute", () => {
 		expect(text).not.toContain("Created");
 		// Nothing was written, so the managed skill can never surface.
 		expect(await Bun.file(path.join(getManagedSkillsDir(), "demo", "SKILL.md")).exists()).toBe(false);
-	});
-});
-
-describe("learn execute", () => {
-	withManagedSkills();
-	let remembered: string[];
-	beforeEach(() => {
-		remembered = [];
-	});
-
-	function learnSession(
-		onRemember = (memory: string) => {
-			remembered.push(memory);
-			return "mem-id";
-		},
-	): ToolSession {
-		const fakeState = {
-			sessionId: "sess-1",
-			session: { sessionManager: { getCwd: () => "/tmp/work" } },
-			rememberScoped: onRemember,
-		};
-		return makeSession(
-			{ "autolearn.enabled": true, "memory.backend": "mnemopi" },
-			{ getMnemopiSessionState: () => fakeState as unknown as MnemopiSessionState },
-		);
-	}
-
-	const skill = { action: "create", name: "worker-host", description: "Debug stderr", body: "# Host" } as const;
-	const lesson = { memory: "Inspect stderr on the host.", skill };
-	const skillFile = (name: string) => Bun.file(path.join(getManagedSkillsDir(), name, "SKILL.md"));
-
-	it("stores a lesson to memory without writing a skill when no skill payload", async () => {
-		await new LearnTool(learnSession()).execute("1", { memory: "Prefer Bun.file over readFileSync." });
-		expect(remembered).toEqual(["Prefer Bun.file over readFileSync."]);
-		// No managed skills written.
-		expect(await fs.readdir(getManagedSkillsDir()).catch(() => [])).toHaveLength(0);
-	});
-
-	it("also mints a managed skill when skill payload is supplied", async () => {
-		const result = await new LearnTool(learnSession()).execute("l2", lesson);
-		expect(remembered).toEqual([lesson.memory]);
-		expect(await skillFile(skill.name).exists()).toBe(true);
-		expect(result.details).toEqual({ skill: skill.name, action: "create" });
-	});
-
-	it("reports both committed writes when refreshing session skills fails", async () => {
-		const session = learnSession();
-		session.refreshSkills = async () => {
-			throw new Error("prompt rebuild failed");
-		};
-		await expect(new LearnTool(session).execute("l-refresh-err", lesson)).rejects.toThrow(
-			/Lesson stored\. Created managed skill "worker-host", but refreshing session skills failed: prompt rebuild failed/,
-		);
-		expect(remembered).toEqual([lesson.memory]);
-		expect(await skillFile(skill.name).exists()).toBe(true);
-	});
-
-	type QueuedItem = { content: string; context?: string };
-	function hindsightSession(queued: QueuedItem[]): ToolSession {
-		const state = {
-			enqueueRetain: async (_id: string, items: QueuedItem[]) => {
-				queued.push(...items);
-			},
-		};
-		return makeSession(
-			{ "autolearn.enabled": true, "memory.backend": "hindsight" },
-			{
-				getHindsightSessionState: () => state as unknown as HindsightSessionState,
-			},
-		);
-	}
-
-	it("reports Hindsight lessons as queued rather than stored", async () => {
-		const queued: QueuedItem[] = [];
-		const result = await new LearnTool(hindsightSession(queued)).execute("hindsight-1", {
-			memory: "Queue this lesson.",
-			context: "from review",
-		});
-		expect(queued.map(({ content, context }) => ({ content, context }))).toEqual([
-			{ content: "Queue this lesson.", context: "from review" },
-		]);
-		expect(result.content[0]).toEqual({ type: "text", text: "Lesson queued for retention." });
-	});
-
-	it.each(["mnemopi", "hindsight"])(
-		"reports the committed %s memory when the skill name is invalid",
-		async backend => {
-			const queued: QueuedItem[] = [];
-			const tool = new LearnTool(backend === "hindsight" ? hindsightSession(queued) : learnSession());
-			const outcome = backend === "hindsight" ? "queued for retention" : "stored";
-			await expect(
-				tool.execute("partial", { memory: "lesson", skill: { ...skill, name: "../evil" } }),
-			).rejects.toThrow(`Lesson ${outcome}, but the managed skill could not be written`);
-			expect(backend === "hindsight" ? queued.map(item => item.content) : remembered).toEqual(["lesson"]);
-		},
-	);
-
-	it("fails the lesson with the write error and skips the skill when the mnemopi write fails", async () => {
-		const session = learnSession(() => {
-			throw new Error("database or disk is full");
-		});
-		await expect(
-			new LearnTool(session).execute("5", {
-				memory: "lesson",
-				skill: { action: "create", name: "should-not-exist", description: "d", body: "b" },
-			}),
-		).rejects.toThrow("Mnemopi did not store the lesson: database or disk is full");
-		// A failed lesson must not leave a minted skill behind.
-		expect(await Bun.file(path.join(getManagedSkillsDir(), "should-not-exist", "SKILL.md")).exists()).toBe(false);
 	});
 });

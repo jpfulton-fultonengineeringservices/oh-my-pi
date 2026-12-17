@@ -9,7 +9,9 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 it("memory tool instructions use memory:// URLs and do not expose raw memory root paths", async () => {
 	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "memory-instructions-"));
 	try {
-		const settings = Settings.isolated({ "memories.enabled": true });
+		// The summary/skill instructions come from the retained rollout-summary pipeline; `local` is
+		// retired from the selector, so this drives the pipeline by naming the id it exercises.
+		const settings = Settings.isolated({ "memory.backend": "local" });
 		const memoryRoot = getMemoryRoot(agentDir, settings.getCwd());
 		await Bun.write(path.join(memoryRoot, "memory_summary.md"), "Use structured retries for flaky network calls.");
 		const instructions = await buildMemoryToolDeveloperInstructions(agentDir, settings.getCwd(), settings);

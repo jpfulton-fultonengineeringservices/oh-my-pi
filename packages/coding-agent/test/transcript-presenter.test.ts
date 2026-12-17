@@ -10,6 +10,7 @@ import type {
 	ExtensionFactory,
 	TranscriptBlock,
 	TranscriptPresentation,
+	TranscriptPresenter,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
@@ -24,6 +25,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { onTranscriptPresentersChanged } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-presentation";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -735,6 +737,37 @@ describe("extension transcript presenters", () => {
 
 		dispose!();
 		expectText(chat(), ["OUTPUT-call1"], ["ROW-call1"]);
+	});
+
+	it("rejects invalid presenters and notifies once per registration and disposal", async () => {
+		const changed = vi.fn();
+		const unsubscribe = onTranscriptPresentersChanged(changed);
+		const first: TranscriptPresenter = () => undefined;
+		const second: TranscriptPresenter = () => "hidden";
+		let disposeFirst: (() => void) | undefined;
+		let disposeSecond: (() => void) | undefined;
+		try {
+			const { extensions } = await installExtensions(pi => {
+				expect(() => pi.registerTranscriptPresenter(null as unknown as TranscriptPresenter)).toThrow(
+					"registerTranscriptPresenter expects a function, got object (extension /ext/0.ts)",
+				);
+				expect(changed).not.toHaveBeenCalled();
+				disposeFirst = pi.registerTranscriptPresenter(first);
+				disposeSecond = pi.registerTranscriptPresenter(second);
+			});
+			expect(extensions[0]!.transcriptPresenters).toEqual([first, second]);
+			expect(changed).toHaveBeenCalledTimes(2);
+			disposeFirst!();
+			expect(extensions[0]!.transcriptPresenters).toEqual([second]);
+			expect(changed).toHaveBeenCalledTimes(3);
+			disposeFirst!();
+			expect(changed).toHaveBeenCalledTimes(3);
+			disposeSecond!();
+			expect(extensions[0]!.transcriptPresenters).toEqual([]);
+			expect(changed).toHaveBeenCalledTimes(4);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	it("installs the presenter of an extension bound after startup", async () => {

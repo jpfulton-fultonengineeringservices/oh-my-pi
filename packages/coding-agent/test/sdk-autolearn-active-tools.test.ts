@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { memvidkbBackend } from "@oh-my-pi/pi-coding-agent/memvidkb/backend";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -23,11 +24,10 @@ describe("createAgentSession force-included tool activation", () => {
 			active: ["read", "manage_skill"],
 		},
 		{
-			name: "omits manage_skill from a restricted session when auto-learn is off",
+			name: "includes manage_skill even without autolearn enabled",
 			settings: {},
 			options: { toolNames: ["read"] },
-			active: ["read"],
-			inactive: ["manage_skill"],
+			active: ["read", "manage_skill"],
 		},
 		{
 			name: "activates checkpoint with an explicit rewind",
@@ -48,15 +48,22 @@ describe("createAgentSession force-included tool activation", () => {
 	});
 
 	it("initializes the selected memory backend before an auto-learn session can run", async () => {
-		const session = await kit.start({
-			settings: Settings.isolated({
-				"autolearn.enabled": true,
-				"memory.backend": "hindsight",
-				"hindsight.apiUrl": "http://127.0.0.1:1",
-				"hindsight.mentalModelsEnabled": false,
-			}),
-			toolNames: ["read"],
-		});
-		expect(session.getHindsightSessionState()).toBeDefined();
+		// The arm's subject is initialisation ordering, not one backend's state: it used to
+		// probe the Hindsight session-state slot, which a selectable id never populates. It
+		// now spies the resolved backend's own `start`, so skipping the call reddens it.
+		const startSpy = spyOn(memvidkbBackend, "start").mockResolvedValue(undefined);
+		try {
+			await kit.start({
+				settings: Settings.isolated({
+					"autolearn.enabled": true,
+					// A selectable id: a retired id now refuses to resolve at all.
+					"memory.backend": "memvidkb",
+				}),
+				toolNames: ["read"],
+			});
+			expect(startSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			startSpy.mockRestore();
+		}
 	});
 });

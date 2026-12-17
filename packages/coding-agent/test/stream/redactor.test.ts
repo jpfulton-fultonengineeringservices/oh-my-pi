@@ -3,18 +3,33 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 
 let redactor: StreamRedactor;
 let cwd: string;
+let agentCwd: string;
+// `setAgentDir` writes env and clears profile keys, so restore exactly what this file found —
+// an absent override must stay absent or later files in the same process snapshot the redirect.
+const originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 beforeAll(async () => {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stream-redactor-"));
+	// Redirect the agent dir: load() reads `<agentDir>/secrets.yml`, and a developer machine's own
+	// secrets file emits extra validation warnings that break the warn-count assertion below.
+	agentCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stream-redactor-agent-"));
+	setAgentDir(agentCwd);
 	redactor = await StreamRedactor.load(cwd, []);
 });
 
 afterAll(async () => {
+	if (originalAgentDirEnv) setAgentDir(originalAgentDirEnv);
+	else {
+		setAgentDir(fallbackAgentDir);
+		delete process.env.PI_CODING_AGENT_DIR;
+	}
 	await fs.rm(cwd, { force: true, recursive: true });
+	await fs.rm(agentCwd, { force: true, recursive: true });
 });
 
 describe("StreamRedactor", () => {

@@ -116,6 +116,14 @@ export interface StatusModes {
 	subagentTreeCost?: number;
 	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
 	subagentTreeAiu?: AiuTotals;
+	/** Main session direct cost from the session tree snapshot. */
+	treeMainCost?: number;
+	/** Children total cost from the session tree snapshot. */
+	treeChildrenCost?: number;
+	/** Root advisor total cost from the session tree snapshot. */
+	treeAdvisorCost?: number;
+	/** True when the tree snapshot is complete (every node cost available). */
+	treeComplete?: boolean;
 	vibeWorkerTokenRate?: () => number | null;
 }
 
@@ -527,6 +535,35 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
 	}
 
+	/**
+	 * Precomputed aggregates from the session tree usage snapshot; returns
+	 * whether any stored value changed (feeds the render diff). The facts
+	 * publish them only while no subagent is focused (see {@link #buildSessionFacts}).
+	 */
+	setSessionTreeUsage(usage: {
+		mainCost: number | undefined;
+		childrenCost: number | undefined;
+		advisorCost: number | undefined;
+		complete: boolean;
+	}): boolean {
+		const modes = this.#modes.peek();
+		if (
+			modes.treeMainCost === usage.mainCost &&
+			modes.treeChildrenCost === usage.childrenCost &&
+			modes.treeAdvisorCost === usage.advisorCost &&
+			modes.treeComplete === usage.complete
+		) {
+			return false;
+		}
+		this.setModes({
+			treeMainCost: usage.mainCost,
+			treeChildrenCost: usage.childrenCost,
+			treeAdvisorCost: usage.advisorCost,
+			treeComplete: usage.complete,
+		});
+		return true;
+	}
+
 	setAutoCompactEnabled(enabled: boolean): void {
 		this.#autoCompact.set(enabled);
 	}
@@ -792,6 +829,14 @@ export class SessionStatusLine implements StatusLineModel {
 			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
+				: {}),
+			...(this.#focusedAgentId === undefined && modes.treeMainCost !== undefined
+				? {
+						treeMainCost: modes.treeMainCost,
+						treeChildrenCost: modes.treeChildrenCost,
+						treeAdvisorCost: modes.treeAdvisorCost,
+						treeComplete: modes.treeComplete,
+					}
 				: {}),
 			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
 			...(advisorCost

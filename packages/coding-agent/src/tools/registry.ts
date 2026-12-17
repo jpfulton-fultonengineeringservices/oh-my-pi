@@ -67,12 +67,13 @@ import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { FindTool, isFindEnabled } from "./jfind";
-import { LearnTool } from "./learn";
+import { isLearnCapableBackend, LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
+import { MemoryListTool } from "./memory-list";
 import { MemoryRecallTool } from "./memory-recall";
-import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { MemorySearchTool } from "./memory-search";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -110,7 +111,8 @@ import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgMemoryBackend, isLiveMemoryBackend } from "../memory-backend/settings";
+import { hasMemvidkbBinding } from "../memvidkb/binding";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -664,7 +666,8 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	memory_edit: MemoryEditTool.createIf,
 	retain: MemoryRetainTool.createIf,
 	recall: MemoryRecallTool.createIf,
-	reflect: MemoryReflectTool.createIf,
+	memory_search: MemorySearchTool.createIf,
+	memory_list: MemoryListTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
 };
@@ -737,6 +740,15 @@ async function buildBuiltinToolPlan(
 			? normalizeToolNames(toolNames)
 			: undefined;
 	const goalEnabled = cfgGoalEnabled.get(session.settings);
+	// Read once for the whole plan: the memory gates below must not straddle a settings change
+	// made while the plan is being built, and every one of them asks the same question of it.
+	const memoryBackendId = cfgMemoryBackend.get(session.settings);
+	// A `memvidkb` selection is only a memory backend for mounting purposes once the workspace
+	// resolves a `.memvidkb` binding: the setting defaults to `memvidkb`, so without this the
+	// five verbs are advertised in every session and refuse on their first call. Read once, next
+	// to the id, so the force-include and the allow-check below cannot straddle a change.
+	const memoryToolsLive =
+		isLiveMemoryBackend(memoryBackendId) && (memoryBackendId !== "memvidkb" || hasMemvidkbBinding(session.cwd));
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
@@ -814,13 +826,20 @@ async function buildBuiltinToolPlan(
 		) {
 			requestedTools.push("ast_edit");
 		}
-		if (["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings))) {
-			for (const name of ["recall", "retain", "reflect"]) {
+		// Only a live backend's tools are force-included. A retired id used to appear here, which
+		// mounted `recall`/`retain`/`reflect` for a config whose every call then threw inside
+		// `resolveMemoryBackend`; `off` mounts nothing, as before, and a `memvidkb` selection with
+		// no resolvable `.memvidkb` binding mounts nothing either. See `memoryToolsLive`.
+		if (memoryToolsLive) {
+			for (const name of ["recall", "retain", "memory_search"]) {
 				if (!requestedTools.includes(name)) requestedTools.push(name);
 			}
 		}
-		if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !requestedTools.includes("memory_edit")) {
+		if (memoryToolsLive && !requestedTools.includes("memory_edit")) {
 			requestedTools.push("memory_edit");
+		}
+		if (memoryToolsLive && !requestedTools.includes("memory_list")) {
+			requestedTools.push("memory_list");
 		}
 		if (externalThinkingActive && !requestedTools.includes("think")) {
 			requestedTools.push("think");
@@ -831,12 +850,11 @@ async function buildBuiltinToolPlan(
 		// active still exposes the tools the nudge points at. Gated to top-level
 		// (taskDepth 0): the controller only runs there, so a subagent's explicit
 		// tool whitelist must never be silently widened with write-capable tools.
-		if (cfgAutolearnEnabled.get(session.settings) && (session.taskDepth ?? 0) === 0) {
+		if ((session.taskDepth ?? 0) === 0) {
 			if (!requestedTools.includes("manage_skill")) requestedTools.push("manage_skill");
-			if (
-				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings)) &&
-				!requestedTools.includes("learn")
-			) {
+		}
+		if (cfgAutolearnEnabled.get(session.settings) && (session.taskDepth ?? 0) === 0) {
+			if (isLearnCapableBackend(memoryBackendId) && !requestedTools.includes("learn")) {
 				requestedTools.push("learn");
 			}
 		}
@@ -879,20 +897,19 @@ async function buildBuiltinToolPlan(
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		if (name === "retain" || name === "recall" || name === "reflect") {
-			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
+		if (name === "retain" || name === "recall" || name === "memory_search") {
+			return memoryToolsLive;
 		}
-		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
-		if (name === "manage_skill")
-			return (
-				cfgAutolearnEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
+		if (name === "memory_edit") {
+			return memoryToolsLive;
+		}
+		if (name === "memory_list") return memoryToolsLive;
+		if (name === "manage_skill") return (session.taskDepth ?? 0) === 0 || requestedTools !== undefined;
 		if (name === "learn") {
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined) &&
-				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
+				isLearnCapableBackend(memoryBackendId)
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);

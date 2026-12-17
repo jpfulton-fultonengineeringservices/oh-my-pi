@@ -53,7 +53,10 @@ async function createFixture(overrides?: Record<string, unknown>) {
 	await Bun.write(sessionFile, `${JSON.stringify({ type: "session", id: "current-thread", cwd: agentDir })}\n`);
 
 	const settings = Settings.isolated({
-		"memories.enabled": true,
+		// The rollout-summary pipeline is retained code that the selector no longer reaches (`local` is
+		// retired), so this engine-level suite names the id it drives directly instead of reaching it
+		// through the `memories.enabled` migration, which now lands on `off`.
+		"memory.backend": "local",
 		"memories.minRolloutIdleHours": 0,
 		"memories.maxRolloutsPerStartup": 16,
 		"memories.threadScanLimit": 64,
@@ -154,15 +157,18 @@ afterEach(() => {
 });
 
 describe("memories runtime", () => {
-	test.each([
-		["legacy setting off", { "memories.enabled": false }, 0],
-		["backend off overrides legacy enabled", { "memory.backend": "off", "memories.enabled": true }, 0],
-		["subagent", {}, 1],
-	] as const)("skips memory startup for %s", async (_name, settings, depth) => {
-		const fx = await createFixture(settings);
-		const open = vi.spyOn(memoryStorage, "openMemoryDb");
-		fx.start(depth);
-		expect(open).not.toHaveBeenCalled();
+	test("startup gating follows memory.backend and skips subagents", async () => {
+		// Gating is the selector alone (memories/index.ts gates on `memory.backend === "local"`);
+		// `memories.enabled` is migration input with no runtime power. It stays set on the off case so a
+		// regression that revives the flag as a gate cannot pass unnoticed.
+		const off = await createFixture({ "memory.backend": "off", "memories.enabled": true });
+		const openSpy = vi.spyOn(memoryStorage, "openMemoryDb");
+		off.start(0);
+		expect(openSpy).not.toHaveBeenCalled();
+
+		const subagent = await createFixture();
+		subagent.start(1);
+		expect(openSpy).not.toHaveBeenCalled();
 	});
 
 	test("startup gating skips when DB is unavailable", async () => {

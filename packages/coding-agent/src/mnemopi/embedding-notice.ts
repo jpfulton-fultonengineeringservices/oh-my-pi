@@ -1,6 +1,6 @@
 import type { EmbeddingRequestFailure } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
-import { redactMemorySecrets } from "../memory-backend/redact";
+import { redactMemorySecrets } from "../utils/memory-redaction";
 import type { AgentSession } from "../session/agent-session";
 import { redactUrlForLog } from "../utils/redact-url";
 

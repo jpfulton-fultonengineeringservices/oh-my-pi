@@ -9,7 +9,6 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
@@ -27,6 +26,57 @@ afterEach(async () => {
 	session = undefined;
 	await tempDir.remove().catch(() => {});
 });
+
+const kbServers: Array<{ stop(): void }> = [];
+
+afterEach(() => {
+	while (kbServers.length > 0) kbServers.pop()?.stop();
+});
+
+/**
+ * Point a workspace at the knowledge service through a real `.memvidkb`, with an
+ * in-process stub answering the health probe (the pattern from
+ * test/sdk-skills.test.ts) so the backend starts without a deployed service.
+ */
+async function writeMemvidkbWorkspaceConfig(cwd: string): Promise<void> {
+	const tokenEnv = "OMP_ADVISOR_MEMORY_KB_TOKEN";
+	process.env[tokenEnv] = "advisor-memory-test-bearer";
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const url = new URL(request.url);
+			await request.text();
+			if (url.pathname === "/healthz") {
+				return new Response("ok", { headers: { "content-type": "text/plain" } });
+			}
+			return Response.json({
+				id: "rec-1",
+				uri: "mv2://dev/rec-1",
+				frameId: "frame-1",
+				track: "dev",
+				title: null,
+				tags: [],
+				originActor: "fulton",
+				capturedAt: "2026-11-16T04:00:00Z",
+				derivedFrom: null,
+			});
+		},
+	});
+	kbServers.push(server);
+	await fs.writeFile(
+		`${cwd}/.memvidkb`,
+		JSON.stringify({
+			version: 1,
+			context: "fulton",
+			baseUrl: `http://127.0.0.1:${server.port}`,
+			tokenEnvVar: tokenEnv,
+			providers: ["litellm"],
+			tracks: ["dev"],
+			remember: "on",
+		}),
+	);
+}
 
 async function startAdvised(backend: string, inMemory = false) {
 	const settings = Settings.isolated({
@@ -60,28 +110,45 @@ async function startAdvised(backend: string, inMemory = false) {
 }
 
 describe("advisor memory context", () => {
-	it("injects the sharpshooter summary into main and advisor prompts without a recall tool", async () => {
+	it("injects the memvidkb instructions into main and advisor prompts", async () => {
 		tempDir = TempDir.createSync("pi-advisor-memory-");
-		const decision = "Keep storage project-scoped for advisor memory test.";
-		const memoryFile = sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
-		await Bun.write(memoryFile, `- ${decision}\n`);
+		await writeMemvidkbWorkspaceConfig(tempDir.path());
 
-		const { session, advisor, tools } = await startAdvised("sharpshooter");
-		expect(session.agent.state.systemPrompt.join("\n")).toContain(decision);
+		const { session, advisor } = await startAdvised("memvidkb");
+		// Primary path: the rendered track list lands in the main agent's system prompt.
+		expect(session.agent.state.systemPrompt.join("\n")).toContain("`dev`");
+		// Advisor path: the same instructions, wrapped as shared background knowledge.
 		const advisorPrompt = advisor.state.systemPrompt.join("\n");
 		expect(advisorPrompt).toContain("<memory-context>");
-		expect(advisorPrompt).toContain(decision);
-		expect(tools.has("recall")).toBe(false);
+		expect(advisorPrompt).toContain("`dev`");
 	});
 
 	it("grants the default advisor roster a recall tool when the backend builds one", async () => {
 		tempDir = TempDir.createSync("pi-advisor-memory-");
-		// Hindsight without apiUrl is inert at runtime but still builds the recall tool.
-		const { tools } = await startAdvised("hindsight");
+		// memvidkb is the only remaining backend that builds the recall tool
+		// (MemoryRecallTool.createIf admits memvidkb alongside the retired ids), which is
+		// exactly what the advisor roster filter consumes.
+		await writeMemvidkbWorkspaceConfig(tempDir.path());
+		const { tools } = await startAdvised("memvidkb");
+		// Default read-only investigative set is unchanged otherwise.
 		expect(["recall", "read", "retain", "edit"].map(name => tools.has(name))).toEqual([true, true, false, false]);
 	});
 
-	it.each(["hindsight", "mnemopi"])("keeps in-memory advisor URL tools bound to the %s session", async backend => {
+	it("grants no recall tool when the backend builds none", async () => {
+		tempDir = TempDir.createSync("pi-advisor-memory-");
+		// `off` stores nothing and builds nothing, so the roster filter must fall back to
+		// the plain read-only investigative set.
+		const { tools } = await startAdvised("off");
+		expect(tools.has("recall")).toBe(false);
+		expect(tools.has("read")).toBe(true);
+	});
+
+	// `memvidkb` keeps the `memory://` surface registered and refuses it as file-backed
+	// storage the active backend does not have; `off` never registers the protocol at all.
+	it.each([
+		{ backend: "memvidkb", refusal: "active backend: memvidkb" },
+		{ backend: "off", refusal: "Unknown protocol: memory://" },
+	] as const)("keeps in-memory advisor URL tools bound to the $backend session", async ({ backend, refusal }) => {
 		tempDir = TempDir.createSync("pi-advisor-memory-urls-");
 		const previousAgentDir = getAgentDir();
 		setAgentDir(tempDir.path());
@@ -93,31 +160,20 @@ describe("advisor memory context", () => {
 			const { session, tools } = await startAdvised(backend, true);
 			expect(session.sessionFile).toBeUndefined();
 			const call = (name: string, args: Record<string, string>) => tools.get(name)!.execute(name, args);
-			const unavailableRoot = `active backend: ${backend}`;
 			for (const [name, args] of [
 				["read", { path: "memory://root" }],
 				["grep", { path: "memory://root", pattern: "Advisor project summary marker" }],
 				["glob", { path: "memory://root" }],
 				["glob", { path: "memory://root/*.md" }],
 			] as const) {
-				await expect(call(name, args)).rejects.toThrow(unavailableRoot);
+				await expect(call(name, args)).rejects.toThrow(refusal);
 			}
 
-			if (backend === "hindsight") {
-				await expect(call("read", { path: "memory://some-id" })).rejects.toThrow(
-					"Hindsight memories are not addressable via memory://",
-				);
-				return;
-			}
-			for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) await Bun.sleep(10);
-			const id = await session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
-			const marker = "Advisor scoped memory marker";
-			for (const result of [
-				await call("read", { path: `memory://${id}` }),
-				await call("grep", { path: `memory://${id}`, pattern: marker }),
-			]) {
-				expect(JSON.stringify(result.content)).toContain(`${marker}.`);
-			}
+			// Neither remaining backend exposes per-record `memory://` rows (the SQLite rows
+			// this half asserted belonged to the retired local store), so the id form must be
+			// refused too. The refusal wording is backend-specific; what is pinned is that the
+			// call cannot succeed.
+			await expect(call("read", { path: "memory://some-id" })).rejects.toThrow();
 		} finally {
 			setAgentDir(previousAgentDir);
 		}

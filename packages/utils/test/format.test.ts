@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
+import { formatCost, formatDuration, formatRate, formatRateStats, oneLine } from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -32,52 +32,85 @@ describe("formatDuration", () => {
 	});
 });
 
-describe("formatAge", () => {
-	const day = 86_400;
-	// Ages past a year once read as hundreds of months ("282mo ago").
-	it("switches from months to years at 365 days", () => {
-		expect(formatAge(364 * day)).toBe("12mo ago");
-		expect(formatAge(365 * day)).toBe("1y ago");
-		expect(formatAge(8_600 * day)).toBe("23y ago");
+describe("formatCost", () => {
+	it("keeps gateway charges a fixed 4-decimal floor loses", () => {
+		// `$${amount.toFixed(4)}` rendered 1.2e-6 as "$0.0000" and rounded 0.00037 away.
+		expect(formatCost(0.00037)).toBe("$0.00037");
+		expect(formatCost(1.2e-6)).toBe("$0.0000012");
+	});
+
+	it("keeps the band tiers and their digit counts", () => {
+		expect(formatCost(0.0123)).toBe("$0.012");
+		expect(formatCost(0.5)).toBe("$0.500");
+		expect(formatCost(1.5)).toBe("$1.50");
+		expect(formatCost(1234.567)).toBe("$1234.57");
+	});
+
+	it("renders zero and non-finite input as $0.0000", () => {
+		expect(formatCost(0)).toBe("$0.0000");
+		expect(formatCost(Number.NaN)).toBe("$0.0000");
+		expect(formatCost(Number.POSITIVE_INFINITY)).toBe("$0.0000");
+		expect(formatCost(Number.NEGATIVE_INFINITY)).toBe("$0.0000");
+	});
+
+	it("negates without losing precision", () => {
+		expect(formatCost(-0.00025)).toBe("-$0.00025");
+		expect(formatCost(-2.5)).toBe("-$2.50");
+	});
+
+	it("honours maxFractionDigits as the precision ceiling", () => {
+		expect(formatCost(0.00037, 4)).toBe("$0.0004");
+		expect(formatCost(0.00037, 6)).toBe("$0.00037");
+		expect(formatCost(1.5, 2)).toBe("$1.50");
+	});
+
+	it("keeps the fixed width when a charge is below the precision cap", () => {
+		// 8 digits is the default cap. Below 1e-8 the widening recovers no digit
+		// at all, and stripping the whole fraction would print "$0.".
+		expect(formatCost(1e-9)).toBe("$0.00000000");
+		expect(formatCost(1e-8)).toBe("$0.00000001");
+		expect(formatCost(1e-9, 6)).toBe("$0.000000");
 	});
 });
 
-describe("formatNumber", () => {
-	it("moves to the next suffix instead of printing 1000K or 1000M", () => {
-		expect(formatNumber(999_499)).toBe("999K");
-		expect(formatNumber(999_500)).toBe("1M");
-		expect(formatNumber(999_499_999)).toBe("999M");
-		expect(formatNumber(999_999_999)).toBe("1B");
+describe("formatRate", () => {
+	it("keeps one decimal below 100 and rounds above it", () => {
+		expect(formatRate(44.06)).toBe("44.1");
+		expect(formatRate(123.4)).toBe("123");
 	});
 
-	it("keeps the existing ranges", () => {
-		expect(formatNumber(999)).toBe("999");
-		expect(formatNumber(1_500)).toBe("1.5K");
-		expect(formatNumber(25_000)).toBe("25K");
-		expect(formatNumber(1_500_000)).toBe("1.5M");
-		expect(formatNumber(25_000_000)).toBe("25M");
-		expect(formatNumber(1_500_000_000)).toBe("1.5B");
-	});
-});
-
-describe("formatBytes", () => {
-	it("moves to the next unit instead of printing 1024.0KB or 1024.0MB", () => {
-		expect(formatBytes(1024 * 1024 - 1)).toBe("1.0MB");
-		expect(formatBytes(1024 * 1024 * 1024 - 1)).toBe("1.0GB");
-		expect(formatBytes(1024 * 1023)).toBe("1023.0KB");
+	it("never prints an impossible one-decimal value at the 100 boundary", () => {
+		expect(formatRate(99.96)).toBe("100");
 	});
 
-	it("keeps the existing ranges", () => {
-		expect(formatBytes(512)).toBe("512B");
-		expect(formatBytes(1536)).toBe("1.5KB");
-		expect(formatBytes(2.3 * 1024 * 1024)).toBe("2.3MB");
+	it("renders zero, negative and non-finite rates as 0", () => {
+		expect(formatRate(0)).toBe("0");
+		expect(formatRate(-3.2)).toBe("0");
+		expect(formatRate(Number.NaN)).toBe("0");
+		expect(formatRate(Number.POSITIVE_INFINITY)).toBe("0");
+		expect(formatRate(Number.NEGATIVE_INFINITY)).toBe("0");
 	});
 });
 
-describe("truncate", () => {
-	it("drops a whole surrogate pair rather than splitting it at the cut", () => {
-		expect(truncate("ab😀cd", 4)).toBe("ab…");
-		expect(truncate("😀😀😀", 4)).toBe("😀…");
-		expect(truncate("x𠮷yz", 3, "")).toBe("x𠮷");
+describe("formatRateStats", () => {
+	const stats = { mean: 41.2, median: 44.1, min: 3.4, max: 123.4, stddev: 12.5 };
+
+	it("renders the spread in med/avg/min/max/σ order with the unit", () => {
+		expect(formatRateStats(stats)).toBe("med 44.1 · avg 41.2 · min 3.4 · max 123 · σ 12.5 tok/s");
+	});
+
+	it("drops the unit label when passed an empty one", () => {
+		expect(formatRateStats(stats, "")).toBe("med 44.1 · avg 41.2 · min 3.4 · max 123 · σ 12.5");
+	});
+});
+
+describe("oneLine", () => {
+	it("collapses every whitespace run, tabs and newlines included, and trims", () => {
+		expect(oneLine("a\n\tb   c ")).toBe("a b c");
+		expect(oneLine("  \n\t  ")).toBe("");
+	});
+
+	it("leaves an already-single-line string untouched", () => {
+		expect(oneLine("keep me")).toBe("keep me");
 	});
 });

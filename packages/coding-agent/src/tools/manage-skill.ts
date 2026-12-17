@@ -8,7 +8,6 @@ import {
 	writeManagedSkill,
 } from "../autolearn/managed-skills";
 import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
-import { cfgAutolearnEnabled } from "../autolearn/settings";
 import manageSkillDescription from "../prompts/tools/manage-skill.md" with { type: "text" };
 import type { ToolSession } from ".";
 
@@ -29,7 +28,7 @@ const manageSkillSchema = type({
 
 export type ManageSkillParams = typeof manageSkillSchema.infer;
 
-/** Direct create/update/delete of isolated managed skills, gated behind `autolearn.enabled`. */
+/** Direct create/update/delete of isolated managed skills. Always available (filesystem operation, independent of autolearn). */
 export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	readonly name = "manage_skill";
 	readonly approval = "write" as const;
@@ -43,7 +42,6 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): ManageSkillTool | null {
-		if (!cfgAutolearnEnabled.get(session.settings)) return null;
 		return new ManageSkillTool(session);
 	}
 

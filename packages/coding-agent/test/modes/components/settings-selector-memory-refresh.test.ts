@@ -31,30 +31,6 @@ function banner(term: TestTerminal): string {
 }
 
 describe("settings memory page and search", () => {
-	it("reveals and hides condition-gated Hindsight rows the moment memory.backend changes via the submenu", () => {
-		cfgMemoryBackend.set(settings, "off");
-		const comp = createSelector();
-		focusMemoryTab(comp);
-		const hindsightRows = ["Hindsight API URL", "Hindsight API Token", "Hindsight Auto Recall"];
-		const before = settingsScreen(comp);
-		expect(before).toContain("Memory Backend");
-		for (const row of hindsightRows) expect(before).not.toContain(row);
-
-		// Memory Backend is the only visible row, so it is selected; its menu opens on the
-		// current value, two steps from "hindsight".
-		for (const key of ["enter", "down", "down", "enter"]) comp.press(key);
-		expect(cfgMemoryBackend.get(settings)).toBe("hindsight");
-		const after = settingsScreen(comp);
-		for (const row of ["Memory Backend", ...hindsightRows]) expect(after).toContain(row);
-
-		// Back to "off" without leaving the tab.
-		for (const key of ["enter", "up", "up", "enter"]) comp.press(key);
-		expect(cfgMemoryBackend.get(settings)).toBe("off");
-		const off = settingsScreen(comp);
-		expect(off).toContain("Memory Backend");
-		for (const row of hindsightRows) expect(off).not.toContain(row);
-	});
-
 	it("saves a pasted Hindsight API token from its settings row", () => {
 		cfgMemoryBackend.set(settings, "hindsight");
 		cfgHindsightApiToken.set(settings, "saved-secret-token");

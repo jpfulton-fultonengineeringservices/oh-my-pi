@@ -851,9 +851,14 @@ describe("CursorExecHandlers mounted tools", () => {
 			executed = true;
 			return { content: [{ type: "text", text: "edited" }], details: {} };
 		});
-		// The deny path throws before any handler runs; the wrapper only probes the loop-emission marker.
+		// The deny path throws inside resolveApproval before any handler runs. The
+		// wrapper consults the loop-emission marker first, then - since the
+		// git-guard denial-visibility change (d072a87aed) - also asks whether a
+		// `tool_result` handler exists, so a listener may rewrite the refusal.
+		// This case asserts the plain throw, so the stub reports no such handler.
 		const wrapped = new ExtensionToolWrapper(mounted, {
 			consumeToolCallEmitted: () => false,
+			hasHandlers: () => false,
 		} as unknown as ExtensionRunner) as unknown as AgentTool;
 		const h = bridge({
 			// The canonical map holds the undecorated tool; the execution override must win.

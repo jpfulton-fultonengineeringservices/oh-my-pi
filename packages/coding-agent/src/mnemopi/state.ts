@@ -26,7 +26,7 @@ import {
 	type RecalledMemory,
 } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
-import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
+import { redactMemorySecrets, redactRememberWrite } from "../utils/memory-redaction";
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";

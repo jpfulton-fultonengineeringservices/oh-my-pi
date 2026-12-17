@@ -27,7 +27,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
+import { redactMemorySecrets as redactSecrets } from "../utils/memory-redaction";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
 import consolidationTemplate from "../prompts/memories/consolidation.md" with { type: "text" };
 import consolidationSystemTemplate from "../prompts/memories/consolidation_system.md" with { type: "text" };
@@ -1568,6 +1568,33 @@ function normalizeLearnedText(text: string, maxChars: number): string {
 	return boundChars(redactSecrets(neutralizeInjection(text)).trim(), maxChars);
 }
 
+/**
+ * Normalize one `learn` capture whichever sink the resolved backend selects.
+ *
+ * Both sinks take text through the same {@link normalizeLearnedText} step this
+ * helper composes — {@link saveLearnedLesson} applies it field-by-field while
+ * the `memvidkb` record writer in `../autolearn/kb-sink` calls this — so a
+ * capture can never be safer on one path than the other. A KB record recalled
+ * and re-injected into later prompts is exactly what the `learned.md` block is,
+ * so it earns the same neutralize-then-redact-then-bound treatment a bare trim
+ * does not.
+ *
+ * @param input - Raw capture fields the `learn` tool supplied them with.
+ * @returns The same shape with `content` and `context` normalized; absent fields
+ * stay absent instead of arriving as empty strings.
+ */
+export function normalizeLearnedLesson(input: MemoryBackendSaveInput): MemoryBackendSaveInput {
+	const content = normalizeLearnedText(input.content, MAX_LEARNED_CONTENT_CHARS);
+	const context =
+		input.context === undefined ? undefined : normalizeLearnedText(input.context, MAX_LEARNED_CONTEXT_CHARS);
+	return {
+		content,
+		...(context === undefined ? {} : { context }),
+		...(input.source === undefined ? {} : { source: input.source }),
+		...(input.importance === undefined ? {} : { importance: input.importance }),
+		...(input.provider === undefined ? {} : { provider: input.provider }),
+	};
+}
 /** Per-path write chains serializing `learned.md` read-modify-write. */
 const learnedWriteChains = new Map<string, Promise<unknown>>();
 

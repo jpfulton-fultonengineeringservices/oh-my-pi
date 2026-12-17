@@ -18740,6 +18740,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** The tree roll-up's per-subagent cost map, exposed so the session-tree snapshot reads the same cache. */
+	getSubagentCostMap(): WeakMap<object, AgentCostSnapshot> {
+		return this.#subagentSpend;
+	}
+
 	/**
 	 * Move the subagents recorded under `previousSessionId` onto this session's id after a fork or branch that
 	 * copied their transcripts: they count in its tree now as they will when its file is restored. The fork's

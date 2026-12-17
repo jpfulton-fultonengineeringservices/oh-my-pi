@@ -58,6 +58,9 @@ const RENDERERS: Record<string, ToolRenderer> = {
 	lsp: lspRenderer,
 	recall: recallRenderer,
 	reflect: reflectRenderer,
+	// The fork renamed `reflect` to `memory_search`; the dashboard keeps the legacy
+	// key (the fork tip did) and answers the new wire name with the same renderer.
+	memory_search: reflectRenderer,
 	retain: retainRenderer,
 	read: readRenderer,
 	report_tool_issue: reportToolIssueRenderer,

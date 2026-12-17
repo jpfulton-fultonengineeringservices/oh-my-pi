@@ -9,7 +9,7 @@ name: Warm bun store cache
 
 on:
    push:
-      branches: [main]
+      branches: [main, fulton/rebase-v19.7.1]
       paths:
          - "bun.lock"
          - ".github/actions/bun-install/**"

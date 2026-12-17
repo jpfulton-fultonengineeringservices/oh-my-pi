@@ -143,7 +143,9 @@ describe("memories/storage", () => {
 		);
 		const model = { provider: "openai", id: "test-model", name: "test-model", contextWindow: 32_000 } as Model;
 		const settings = Settings.isolated({
-			"memories.enabled": true,
+			// The startup scan belongs to the retained rollout-summary pipeline; `local` is retired from
+			// the selector, so the suite drives the pipeline by naming the id it exercises.
+			"memory.backend": "local",
 			"memories.minRolloutIdleHours": 0,
 			"memories.maxRolloutsPerStartup": 16,
 			"memories.threadScanLimit": 64,

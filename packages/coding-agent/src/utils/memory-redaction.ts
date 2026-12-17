@@ -4,6 +4,11 @@
  * `recall` puts stored memories back into the prompt, so a stored credential reaches
  * every provider on every later turn. The `local` and `sharpshooter` backends each
  * carried a private copy of this pattern list. `mnemopi` carried none.
+ *
+ * Lives in `utils/` rather than beside the memory backends because two live planes need it
+ * and neither may depend on the other's directory: `memvidkb` ships, while
+ * `hindsight`/`mnemopi`/`sharpshooter`/`memories` stay typechecked. A shared leaf module
+ * keeps one redaction pass reachable from all of them without importing a retired backend.
  */
 
 // Fixed-prefix provider tokens. Each is anchored on a literal, so it matches in one

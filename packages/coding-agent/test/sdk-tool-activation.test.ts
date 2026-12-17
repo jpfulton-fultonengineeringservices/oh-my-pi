@@ -1118,7 +1118,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				modelRoles: { image: "openai/gpt-image-1" },
 				"generate_image.enabled": true,
 				"speechgen.enabled": true,
-				"memory.backend": "hindsight",
+				"memory.backend": "memvidkb",
 				"autolearn.enabled": true,
 			});
 		const restricted = await open({
@@ -1163,7 +1163,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		);
 		expect(normal.getActiveToolNames()).not.toContain("write");
 		expect(normal.getToolCommandEntries()).toEqual([]);
-		expect(normal.getAllToolNames()).toEqual(expect.arrayContaining(["recall", "retain", "reflect"]));
+		expect(normal.getAllToolNames()).toEqual(
+			expect.arrayContaining(["recall", "retain", "memory_search", "memory_edit", "memory_list"]),
+		);
 	});
 
 	it("permits only explicitly named SDK custom tools when a restricted caller opts in", async () => {
@@ -1469,7 +1471,10 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await session.reconcileBuiltinTools();
 		// The guidance itself is a prompt input: it reaches the head through the settings-wide refresh proposal.
 		await settleSettingListeners(session);
-		expect(session.hasBuiltInTool("manage_skill")).toBe(false);
+		// The fork decoupled `manage_skill` from `autolearn.enabled`: it is force-included and
+		// allowed at taskDepth 0 regardless of the setting, so the override drops only `learn`
+		// and the autolearn-gated guidance block — not the tool itself.
+		expect(session.hasBuiltInTool("manage_skill")).toBe(true);
 		expect(session.hasBuiltInTool("learn")).toBe(false);
 		expect(promptText(session)).not.toContain("manage_skill");
 	});

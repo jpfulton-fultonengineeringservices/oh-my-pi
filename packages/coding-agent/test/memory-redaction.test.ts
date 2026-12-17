@@ -4,7 +4,7 @@ import {
 	redactMemorySecrets,
 	redactMemoryTextFields,
 	redactRememberWrite,
-} from "@oh-my-pi/pi-coding-agent/memory-backend/redact";
+} from "@oh-my-pi/pi-coding-agent/utils/memory-redaction";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";

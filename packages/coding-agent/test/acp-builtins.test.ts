@@ -235,12 +235,22 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/todo foobar", failed: true, out: ["Unknown /todo subcommand"] },
 	{ cmd: "/memory unknownverb", failed: true, out: ["Usage: /memory"] },
 	// Memory off is not an "off backend".
-	{ cmd: "/memory stats", out: ["Memory backend is off — there is nothing to show."] },
-	{ cmd: "/memory diagnose", out: ["Memory backend is off — there is nothing to show."] },
 	{
 		cmd: "/memory stats",
-		out: ["Memory stats is not available for the local backend."],
-		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
+		out: ["Memory backend is off — there is nothing to show."],
+		setup: t => cfgMemoryBackend.set(t.runtime.settings, "off"),
+	},
+	{
+		cmd: "/memory diagnose",
+		out: ["Memory backend is off — there is nothing to show."],
+		setup: t => cfgMemoryBackend.set(t.runtime.settings, "off"),
+	},
+	{
+		cmd: "/memory stats",
+		// `memvidkb` is the selectable id without a stats hook; the retired ids can no longer be
+		// resolved at all, so they cannot stand in for "a real backend with no hook".
+		out: ["Memory stats is not available for the memvidkb backend."],
+		setup: t => cfgMemoryBackend.set(t.runtime.settings, "memvidkb"),
 	},
 	{ cmd: "/compact", out: ["Compacted."] },
 	{

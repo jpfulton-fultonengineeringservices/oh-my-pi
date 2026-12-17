@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -9,11 +9,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
-import { getManagedSkillsDir, readManagedSkillProvenance } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
-import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -274,66 +270,20 @@ describe("learned-lesson read-back", () => {
 });
 
 describe("learn tool (local backend)", () => {
-	function localSession(): ToolSession {
-		const settings = Settings.isolated({ "autolearn.enabled": true, "memory.backend": "local" });
-		spyOn(settings, "getAgentDir").mockReturnValue(agentDir);
-		// Settings pinned elsewhere (embedded host): lessons must follow the session cwd.
-		spyOn(settings, "getCwd").mockReturnValue(temp.join("host"));
-		return {
-			cwd,
-			hasUI: false,
-			skipPythonPreflight: true,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings,
-		};
-	}
+	// The `learn` tool's local-sink arms came out with the backend: a retired id no longer
+	// mounts the tool, and `execute` resolves through the selector and refuses before any
+	// writer runs, so these three could only pass by driving a sink no config can select.
+	// Deleted: "requires write approval for a lesson saved to the session's directory",
+	// "rejects a global lesson without creating learned.md", "execute throws when the lesson
+	// is empty after sanitization". The refusal itself is covered in
+	// test/autolearn-learn-memvidkb.test.ts, "refuses a retired local config and mints nothing".
 
-	it("requires write approval for a lesson saved to the session's directory", async () => {
-		const tool = new LearnTool(localSession());
-		const input = { memory: "A local tool lesson" };
-		expect(tool.approval(input)).toBe("write");
-		await tool.execute("1", input);
-		expect(await Bun.file(learnedFile).text()).toContain("- A local tool lesson");
-	});
-
-	it("rejects a global lesson without creating learned.md", async () => {
-		await expect(
-			new LearnTool(localSession()).execute("local-global", {
-				memory: "A cross-project lesson must not become project-local.",
-				scope: "global",
-			}),
-		).rejects.toThrow(/not available with the local memory backend/i);
-		expect(await Bun.file(learnedFile).exists()).toBe(false);
-	});
-
-	it("execute throws when the lesson is empty after sanitization", async () => {
-		await expect(new LearnTool(localSession()).execute("2", { memory: "   " })).rejects.toThrow(/empty/i);
-		expect(await Bun.file(learnedFile).exists()).toBe(false);
-	});
-
-	it("stamps the source session and project on a managed skill it creates", async () => {
-		const originalAgentDir = getAgentDir();
-		setAgentDir(agentDir);
-		try {
-			await new LearnTool({ ...localSession(), getSessionId: () => "session-learn" }).execute("3", {
-				memory: "Rebuild the bindings after bumping the native crate.",
-				skill: {
-					action: "create",
-					name: "native-bump",
-					description: "When bumping the native crate.",
-					body: "1. Bump\n2. Rebuild bindings",
-				},
-			});
-			const content = await Bun.file(path.join(getManagedSkillsDir(), "native-bump", "SKILL.md")).text();
-			const { frontmatter } = parseFrontmatter(content, { source: "test", rawKeys: true });
-			expect(readManagedSkillProvenance(frontmatter)).toMatchObject({
-				generator: "learn",
-				sessions: ["session-learn"],
-				projects: [cwd],
-			});
-		} finally {
-			setAgentDir(originalAgentDir);
-		}
-	});
+	// Upstream's v19.7.1 added "stamps the source session and project on a managed skill it
+	// creates" on top of the retired-local session this file used to drive. The fork never
+	// carried that arm (it is absent from the fork tip) and the retirement it drives here is
+	// the same one above: a retired id refuses before any writer runs. The learn->managed-skill
+	// provenance stamping itself is covered by test/autolearn-managed-skills.test.ts
+	// ("stamps creation provenance and carries it across updates"), and the memvidkb mint path
+	// by test/autolearn-learn-memvidkb.test.ts ("mint a managed skill and back it with its
+	// own record, lesson first").
 });

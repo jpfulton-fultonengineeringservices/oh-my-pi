@@ -80,6 +80,74 @@ export async function findRepoRoot(startDir: string): Promise<string | null> {
 	}
 }
 
+export async function walkUp(
+	startDir: string,
+	name: string,
+	opts: { file?: boolean; dir?: boolean } = {},
+): Promise<string | null> {
+	const { file = true, dir = true } = opts;
+	let current = resolvePath(startDir);
+
+	while (true) {
+		const entries = await readDirEntries(current);
+		const entry = entries.find(e => e.name === name);
+		if (entry && matchesKind(entry, file, dir)) return path.join(current, name);
+		const parent = path.dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
+/** Sibling of {@link readDirEntries}: the same cache, filled by a synchronous scan. */
+function readDirEntriesSync(dirPath: string): fs.Dirent[] {
+	const abs = resolvePath(dirPath);
+	if (dirCache.has(abs)) {
+		return dirCache.get(abs) ?? [];
+	}
+
+	try {
+		const entries = fs.readdirSync(abs, { withFileTypes: true });
+		dirCache.set(abs, entries);
+		return entries;
+	} catch {
+		dirCache.set(abs, []);
+		return [];
+	}
+}
+
+/** Whether a found entry satisfies the kinds the walk was asked for. */
+function matchesKind(entry: fs.Dirent, file: boolean, dir: boolean): boolean {
+	return (file && entry.isFile()) || (dir && entry.isDirectory());
+}
+
+/**
+ * Synchronous upward scan: the same entry-kind rules and the same
+ * directory cache, so a directory read by either is read once. Use it from a
+ * synchronous call path (config discovery at module load); everything else should
+ * await {@link walkUp}.
+ *
+ * As in the async walk, entries are classified from `readdir` without following
+ * them, so a symlinked file or directory matches neither kind and the walk keeps
+ * climbing past it.
+ */
+export function walkUpSync(
+	startDir: string,
+	name: string,
+	opts: { file?: boolean; dir?: boolean } = {},
+): string | null {
+	const { file = true, dir = true } = opts;
+	let current = resolvePath(startDir);
+
+	while (true) {
+		const entries = readDirEntriesSync(current);
+		const entry = entries.find(e => e.name === name);
+		if (entry && matchesKind(entry, file, dir)) return path.join(current, name);
+		const parent = path.dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
 export function cacheStats(): { content: number; dir: number } {
 	return {
 		content: contentCache.size,

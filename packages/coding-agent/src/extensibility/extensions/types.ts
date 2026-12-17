@@ -1010,6 +1010,45 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface SessionTreeUsageNode {
+	/** Stable agent id (MAIN_AGENT_ID for root). */
+	id: string;
+	/** Parent id, undefined for root-level nodes. */
+	parentId: string | undefined;
+	/** Root session, a subagent child, or a passive advisor. */
+	kind: "main" | "child" | "advisor";
+	/** Direct assistant+model cost, excluding subagent/advisor spend. Undefined when unavailable (parked/pending hydration). */
+	directCost: number | undefined;
+	/** Token breakdown when direct cost is available. */
+	directTokens?: {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+	};
+	/** Whether the agent is live (not parked/disposed). */
+	live: boolean;
+}
+
+/**
+ * Tree-shaped usage snapshot for the full session tree.
+ *
+ * **This is the single authority for tree cost.** Gateway metadata is for
+ * observability only; `getUsageStatistics().subagentCost` is a fallback used
+ * only when no snapshot is available. Direct-route subagents are the case the
+ * gateway cannot see, so it can never be the cost authority.
+ */
+export interface SessionTreeUsage {
+	rootSessionId: string;
+	rootSessionFile: string | undefined;
+	/** Monotonic counter; increases each time the snapshot changes. */
+	epoch: number;
+	/** True when every node's direct cost is available. */
+	complete: boolean;
+	/** Root-first, depth-first node list. */
+	nodes: readonly SessionTreeUsageNode[];
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -1021,6 +1060,8 @@ export interface ExtensionContext {
 	getContextBreakdown(): Promise<ContextBreakdown | undefined>;
 	/** Get a read-only snapshot of async jobs owned by this session. */
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
+	/** Get a tree-shaped usage snapshot for this session and all its subagents/advisors. */
+	getSessionTreeUsage?(): SessionTreeUsage | undefined;
 	/**
 	 * Cancel a running async job this session owns (an id from {@link getAsyncJobSnapshot}), as `/jobs kill <id>`
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
@@ -2874,6 +2915,7 @@ export interface ExtensionContextActions {
 	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
+	getSessionTreeUsage?: () => SessionTreeUsage | undefined;
 }
 
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). */

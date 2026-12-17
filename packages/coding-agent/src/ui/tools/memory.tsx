@@ -1,13 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Memory tools: `retain` (the memories being stored, as a list), `recall`
- * (the query and what was found) and `reflect` (the query and the answer as
- * markdown). Each head is the tool name with its query and outcome.
+ * Memory tools: `retain` (the memories being stored, as a list, each carrying the
+ * id the backend assigned it), `recall` (the query and what was found),
+ * `memory_search` (the query and the answer as markdown) and `memory_list` (the
+ * stored inventory). Each head is the tool name with its query and outcome.
  *
  * Terminal look: `memory` (`src/ui/styles/tools/memory.ts`).
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import type { MemoryRetainDetails } from "../../tools/details/memory";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -76,16 +78,50 @@ function errorView(title: string, result: ToolResult, query: string | undefined)
 	};
 }
 
-function retainItems(args: RetainArgs | undefined): string[] {
-	const items: string[] = [];
-	for (const item of args?.items ?? []) {
-		const content = item?.content?.trim();
-		if (content) items.push(replaceTabs(content));
-	}
-	return items;
+/** One rendered item: the text to show, and the slot in `items` it came from. */
+interface RetainContent {
+	content: string;
+	index: number;
 }
 
-function retainView(args: RetainArgs | undefined, outcome: string | undefined, result: boolean): ToolView {
+/**
+ * The items worth rendering, each tagged with the index of the `items` entry it came
+ * from. The blank ones are skipped — nothing is worth showing for them — but the
+ * numbering survives, because the backend wrote them and holds an id for them: pairing
+ * `details.ids` by rendered position instead of source index would slide every later
+ * id onto the content of another item, and the id is the handle `memory_edit` takes.
+ */
+function retainItems(args: RetainArgs | undefined): RetainContent[] {
+	const items = args?.items;
+	if (!Array.isArray(items)) return [];
+	const contents: RetainContent[] = [];
+	for (const [index, item] of items.entries()) {
+		const content = item?.content?.trim();
+		if (content) contents.push({ content: replaceTabs(content), index });
+	}
+	return contents;
+}
+
+/**
+ * The tool's own status line: the count sentence of its result, minus the trailing
+ * period and minus a lone item's id. The id belongs on the item's own line below,
+ * where `memory_edit`'s handle reads next to the content it names; the header would
+ * only say it twice.
+ */
+function retainSummary(output: string): string {
+	return output
+		.split("\n", 1)[0]!
+		.trim()
+		.replace(/\s+id=\S+$/, "")
+		.replace(/\.$/, "");
+}
+
+function retainView(
+	args: RetainArgs | undefined,
+	outcome: string | undefined,
+	result: boolean,
+	ids?: readonly string[],
+): ToolView {
 	const items = retainItems(args);
 	return {
 		label: label("Retain", outcome),
@@ -93,8 +129,8 @@ function retainView(args: RetainArgs | undefined, outcome: string | undefined, r
 		body:
 			items.length > 0 ? (
 				<list>
-					{items.map((item, i) => (
-						<item key={String(i)} label={item} />
+					{items.map(({ content, index }) => (
+						<item key={String(index)} label={content} detail={ids?.[index] ? `id=${ids[index]}` : undefined} />
 					))}
 				</list>
 			) : undefined,
@@ -103,19 +139,19 @@ function retainView(args: RetainArgs | undefined, outcome: string | undefined, r
 			result,
 			title: "Retain",
 			outcome,
-			items,
+			items: items.map(({ content, index }) => (ids?.[index] ? `${content}  id=${ids[index]}` : content)),
 		} satisfies MemoryTerm,
 	};
 }
 
-export const retainPresenter: ToolPresenter<RetainArgs> = {
+export const retainPresenter: ToolPresenter<RetainArgs, MemoryRetainDetails> = {
 	inline: true,
 	merge: true,
 	call: args => retainView(args, undefined, false),
 	result(result, _state, args) {
 		if (result.isError) return errorView("Retain", result, undefined);
-		const text = resultText(result).trim().replace(/\.$/, "");
-		return retainView(args, text || undefined, true);
+		const text = retainSummary(resultText(result));
+		return retainView(args, text || undefined, true, result.details?.ids);
 	},
 };
 
@@ -184,38 +220,81 @@ function firstLines(text: string, count: number): string {
 	return text;
 }
 
-export const reflectPresenter: ToolPresenter<QueryArgs> = {
+export const memorySearchPresenter: ToolPresenter<QueryArgs> = {
 	inline: true,
 	merge: true,
 	call: args => {
 		const query = queryOf(args);
 		return {
-			label: label("Reflect", query),
-			term: { look: "memory", title: "Reflect", query } satisfies MemoryTerm,
+			label: label("Memory Search", query),
+			term: { look: "memory", title: "Memory Search", query } satisfies MemoryTerm,
 		};
 	},
 	result(result, _state, args): ToolView {
 		const query = queryOf(args);
-		if (result.isError) return errorView("Reflect", result, query);
+		if (result.isError) return errorView("Memory Search", result, query);
 		const text = resultText(result).trim();
 		const lines = text
 			.split("\n")
 			.filter(line => line.trim() !== "")
 			.map(replaceTabs);
 		return {
-			label: label("Reflect", query),
+			label: label("Memory Search", query),
 			preview: { lines: REFLECT_PREVIEW },
 			body: text ? <md role="omp.memory.reflect" text={firstLines(text, REFLECT_NATIVE_LINES)} /> : undefined,
 			term: {
 				look: "memory",
 				result: true,
-				title: "Reflect",
+				title: "Memory Search",
 				query,
 				lines,
 				collapsedLines: REFLECT_PREVIEW,
 				expandedLines: REFLECT_EXPANDED_LINES,
 			} satisfies MemoryTerm,
 		};
+	},
+};
+
+/** `memory_list` args: how many records to list and how far to page. */
+export interface MemoryListArgs {
+	readonly limit?: number;
+	readonly offset?: number;
+}
+
+/** `memory_list`: the stored inventory as the tool reports it, the head the scope it listed. */
+function memoryListView(
+	args: MemoryListArgs | undefined,
+	outcome: string | undefined,
+	result: boolean,
+	lines: readonly string[] | undefined,
+): ToolView {
+	return {
+		label: label("Memory List", outcome),
+		preview: { lines: RETAIN_PREVIEW },
+		body: lines && lines.length > 0 ? <text spans={[{ s: "muted", t: lines.join("\n") }]} wrap="word" /> : undefined,
+		term: {
+			look: "memory",
+			result,
+			title: "Memory List",
+			outcome,
+			lines,
+		} satisfies MemoryTerm,
+	};
+}
+
+export const memoryListPresenter: ToolPresenter<MemoryListArgs> = {
+	inline: true,
+	merge: true,
+	call: args => memoryListView(args, undefined, false, undefined),
+	result(result, _state, args) {
+		if (result.isError) return errorView("Memory List", result, undefined);
+		const text = resultText(result).trim();
+		const lines = text
+			.split("\n")
+			.map(replaceTabs)
+			.filter(line => line.trim() !== "");
+		const outcome = lines.length > 0 ? lines[0]! : undefined;
+		return memoryListView(args, outcome, true, lines.length > 0 ? lines.slice(1) : undefined);
 	},
 };
 
@@ -266,4 +345,5 @@ export const learnPresenter: ToolPresenter<LearnArgs> = {
 registerToolPresenter("learn", learnPresenter);
 registerToolPresenter("retain", retainPresenter);
 registerToolPresenter("recall", recallPresenter);
-registerToolPresenter("reflect", reflectPresenter);
+registerToolPresenter("memory_search", memorySearchPresenter);
+registerToolPresenter("memory_list", memoryListPresenter);

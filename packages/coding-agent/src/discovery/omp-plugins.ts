@@ -34,7 +34,9 @@ import {
 	createSourceMeta,
 	CUSTOM_TOOL_EXTENSIONS,
 	customToolFromFile,
+	containsUnresolvedSecretPlaceholder,
 	expandEnvVarsDeep,
+	loadPluginSettingSecretsForRoot,
 	loadFilesFromDir,
 	mergeLoadResults,
 	parseMcpPlatforms,
@@ -277,9 +279,13 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			logger.warn(`[omp-plugins] Invalid JSON in ${mcpPath}`);
 			continue;
 		}
+		// Parity with the claude-plugins provider: linked/CLI roots may carry
+		// `${OMP_SECRET_…}` placeholders resolved from plugin settings.
+		const secretEnv = await loadPluginSettingSecretsForRoot(ctx, parsed.mcpServers);
 		const servers = expandEnvVarsDeep(parsed.mcpServers, {
 			CLAUDE_PLUGIN_ROOT: root.path,
 			OMP_PLUGIN_ROOT: root.path,
+			...secretEnv,
 		});
 		if (!servers || typeof servers !== "object" || Array.isArray(servers)) continue;
 
@@ -288,6 +294,18 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			const cfg = serverCfg as RawMcpServer;
 			if (typeof cfg.command !== "string" && typeof cfg.url !== "string") {
 				warnings.push(`[omp-plugins] Skipping MCP server "${serverName}" in ${mcpPath}: missing command or url`);
+				continue;
+			}
+			// Same narrow skip-guard as claude-plugins: never connect a server
+			// still holding an unresolved OMP_SECRET_ placeholder literal.
+			if (
+				containsUnresolvedSecretPlaceholder(cfg.url) ||
+				containsUnresolvedSecretPlaceholder(cfg.headers) ||
+				containsUnresolvedSecretPlaceholder(cfg.env)
+			) {
+				const warning = `[omp-plugins] Skipping MCP server "${serverName}" in ${mcpPath}: unresolved OMP_SECRET_ placeholder — set the plugin setting via \`omp plugin config set\``;
+				warnings.push(warning);
+				logger.warn(warning);
 				continue;
 			}
 			// Root relative command/cwd at the plugin's config directory, not the

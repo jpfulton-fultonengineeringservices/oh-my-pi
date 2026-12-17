@@ -10,6 +10,7 @@ import {
 	getPluginsDir,
 	getProjectDir,
 	isEnoent,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -409,6 +410,20 @@ export interface ScanSkillsFromDirOptions {
 	level: "user" | "project";
 	requireDescription?: boolean;
 	/**
+	 * Directory levels below `dir` to scan for `<name>/SKILL.md`. The default `1`
+	 * is the historical single level (`<dir>/<name>/SKILL.md`) that every provider
+	 * whose upstream documents a flat layout relies on (`.github/skills`, custom
+	 * directories, plugin package `skills/`). Higher values additionally descend
+	 * into *group* directories, and only into those: a directory is descended into
+	 * exactly when it has no `SKILL.md` of its own, because a directory that owns
+	 * one IS a skill — its `references/`, `templates/` and `assets/`
+	 * subdirectories are then never listed and so can never be mistaken for child
+	 * skills. A group name is not part of a skill's invocation name; only the
+	 * immediate skill directory (or its frontmatter `name`) is. Native OMP roots
+	 * pass {@link MAX_SKILL_NESTING_DEPTH}.
+	 */
+	maxDepth?: number;
+	/**
 	 * When true, treat a `SKILL.md` sitting directly under `dir` as a single skill in addition to
 	 * scanning `<dir>/<name>/SKILL.md` children. Matches the Claude plugin manifest convention
 	 * that lets a skill path point at a directory containing `SKILL.md` directly (e.g.
@@ -441,6 +456,16 @@ export function compareSkillOrder(aName: string, aPath: string, bName: string, b
 	return cmp(aPath, bPath);
 }
 
+/**
+ * Deepest directory level below a skills root that {@link scanSkillsFromDir} walks
+ * when `maxDepth` asks it to follow group directories: level 1 is the historical
+ * `<dir>/<name>/SKILL.md`, level 2 `<dir>/<group>/<name>/SKILL.md`, and so on. The
+ * bound is what makes the descent safe to enable on a directory the operator does
+ * not fully control — a pathological tree costs a bounded number of `readdir`
+ * calls per branch instead of an unbounded walk.
+ */
+export const MAX_SKILL_NESTING_DEPTH = 5;
+
 export async function scanSkillsFromDir(
 	_ctx: LoadContext,
 	options: ScanSkillsFromDirOptions,
@@ -448,16 +473,18 @@ export async function scanSkillsFromDir(
 	const items: Skill[] = [];
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false } = options;
+	const maxDepth = Math.max(1, Math.trunc(options.maxDepth ?? 1));
+	// Resolved scan root, the reference for both descent guards below. A root that
+	// cannot be resolved gets no descent at all: a scan that cannot locate itself
+	// on disk has no business walking a subtree of it.
+	const rootRealPath = await realpathIfExists(dir);
+	// Realpaths of directories already listed. `readdir` reports a symlink as an
+	// ordinary entry, so a link pointing at an ancestor — or at a sibling that
+	// links back — would otherwise be re-listed until the depth bound, duplicating
+	// every skill beneath it.
+	const listedDirectories = new Set<string>();
+	if (rootRealPath !== null) listedDirectories.add(rootRealPath);
 
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(dir, { withFileTypes: true });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			warnings.push(`Failed to read skills directory: ${dir} (${String(error)})`);
-		}
-		return { items, warnings };
-	}
 	const loadSkill = async (skillPath: string) => {
 		try {
 			const content = await readFile(skillPath);
@@ -491,6 +518,55 @@ export async function scanSkillsFromDir(
 		}
 	};
 
+	/**
+	 * List the skills in `scanDir` (a level of the tree under `dir`) and descend
+	 * into its group directories. `depth` is that level's distance from `dir`, so
+	 * the top-level call at depth 1 finds `<dir>/<name>/SKILL.md`.
+	 */
+	const scanLevel = async (scanDir: string, depth: number): Promise<void> => {
+		let entries: fs.Dirent[];
+		try {
+			entries = await fs.promises.readdir(scanDir, { withFileTypes: true });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				warnings.push(`Failed to read skills directory: ${scanDir} (${String(error)})`);
+			}
+			return;
+		}
+		const levelWork: Promise<void>[] = [];
+		for (const entry of entries) {
+			if (entry.name.startsWith(".")) continue;
+			if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+			const entryDir = path.join(scanDir, entry.name);
+			const skillPath = path.join(entryDir, "SKILL.md");
+			// The predicate that keeps the descent honest: a directory owning a
+			// SKILL.md IS a skill, so its own references/, templates/, assets/ and
+			// scripts/ subdirectories are never listed and can never be read as a set
+			// of child skills. Only a directory WITHOUT one is a candidate group.
+			if (fs.existsSync(skillPath)) {
+				levelWork.push(loadSkill(skillPath));
+				continue;
+			}
+			if (depth >= maxDepth || rootRealPath === null) continue;
+			const groupRealPath = await realpathIfExists(entryDir);
+			if (groupRealPath === null) continue;
+			// A group resolving outside the scan root is not this root's to read: one
+			// symlink must not turn a skills directory into a reader for an arbitrary
+			// subtree. Reaching an already-listed directory is the cycle guard doing
+			// its job, not a defect, so that case stays silent.
+			if (!pathIsWithin(rootRealPath, groupRealPath)) {
+				warnings.push(
+					`Skipping skill group that resolves outside its skills root: ${entryDir} -> ${groupRealPath}`,
+				);
+				continue;
+			}
+			if (listedDirectories.has(groupRealPath)) continue;
+			listedDirectories.add(groupRealPath);
+			levelWork.push(scanLevel(entryDir, depth + 1));
+		}
+		await Promise.all(levelWork);
+	};
+
 	const work: Promise<void>[] = [];
 	if (options.includeSelf) {
 		const selfSkillPath = path.join(dir, "SKILL.md");
@@ -498,14 +574,7 @@ export async function scanSkillsFromDir(
 			work.push(loadSkill(selfSkillPath));
 		}
 	}
-	for (const entry of entries) {
-		if (entry.name.startsWith(".")) continue;
-		if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-		const skillPath = path.join(dir, entry.name, "SKILL.md");
-		if (fs.existsSync(skillPath)) {
-			work.push(loadSkill(skillPath));
-		}
-	}
+	work.push(scanLevel(dir, 1));
 	await Promise.all(work);
 
 	// Deterministic ordering: async file reads complete nondeterministically, so sort after loading.
@@ -564,6 +633,136 @@ export function expandEnvVarsDeep<T>(obj: T, extraEnv?: Record<string, string>):
 		return result as T;
 	}
 	return obj;
+}
+
+/**
+ * Plugin-settings secret support for MCP server configs served by the
+ * marketplace and extension-package providers.
+ *
+ * A plugin may reference a stored secret in its `.mcp.json` with a
+ * `${OMP_SECRET_<SETTING_KEY>}` placeholder (setting keys match
+ * case-insensitively; the placeholder name is the upper-cased setting key).
+ * {@link loadPluginSettingSecretsForRoot} resolves the owning plugin's stored
+ * settings — the same store `omp plugin config set` writes — into the extra-env
+ * map consumed by {@link expandEnvVarsDeep}. Values not named by a placeholder
+ * never enter the map, so ambient `${VAR}` semantics are untouched.
+ */
+
+/** Placeholder prefix plugins use to pull a secret from plugin settings. */
+export const OMP_SECRET_PLACEHOLDER_PREFIX = "${OMP_SECRET_";
+
+/** Collect the `OMP_SECRET_*` names referenced by any string inside `value`. */
+function collectSecretNames(value: unknown, names: Set<string>) {
+	if (typeof value === "string") {
+		for (const match of value.matchAll(/\$\{([^}:]+)(?::-[^}]*)?\}/g)) {
+			const varName = match[1];
+			if (varName !== undefined && varName.startsWith("OMP_SECRET_")) names.add(varName);
+		}
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) collectSecretNames(item, names);
+		return;
+	}
+	if (value !== null && typeof value === "object") {
+		for (const nested of Object.values(value)) collectSecretNames(nested, names);
+	}
+}
+
+/** Pick the scalar values of one settings record; objects/arrays/null are skipped. */
+function scalarSettings(record: unknown) {
+	const out: Record<string, string> = {};
+	if (!isRecord(record)) return out;
+	for (const [key, value] of Object.entries(record)) {
+		if (typeof value === "string") out[key] = value;
+		else if (typeof value === "number" && Number.isFinite(value)) out[key] = String(value);
+		else if (typeof value === "boolean") out[key] = String(value);
+	}
+	return out;
+}
+
+/** Flatten a runtime-config `settings` map (per-plugin records) into scalar key/values. */
+function flattenSettingsRecords(settingsField: unknown) {
+	const flat: Record<string, string> = {};
+	if (!isRecord(settingsField)) return flat;
+	for (const [, settings] of Object.entries(settingsField)) Object.assign(flat, scalarSettings(settings));
+	return flat;
+}
+
+/** Parse a JSON file read through the cached fs facade; null when unreadable or malformed. */
+async function readJsonFile(filePath: string) {
+	const content = await readFile(filePath);
+	if (content === null) return null;
+	const parsed = tryParseJson<unknown>(content);
+	return isRecord(parsed) ? parsed : null;
+}
+
+/**
+ * Build the `${OMP_SECRET_*}` extra-env map for one plugin root's MCP config.
+ * Lanes merge in precedence order — user lockfile (`omp plugin config set`
+ * store), then the active project's `.omp` lockfile, then its
+ * `plugin-overrides.json` — so a project lane shadows a user lane for the same
+ * setting key. Only the names actually referenced by the config reach the
+ * result, keeping unrelated plugin secrets out of the environment surface.
+ * Fail-soft: any read error degrades to the empty map.
+ */
+export async function loadPluginSettingSecretsForRoot(ctx: LoadContext, config: unknown) {
+	const extraEnv: Record<string, string> = {};
+	const needed = new Set<string>();
+	collectSecretNames(config, needed);
+	if (needed.size === 0) return extraEnv;
+	try {
+		const flat = new Map<string, string>();
+		const applyFlat = (record: Record<string, string>) => {
+			for (const [key, value] of Object.entries(record)) flat.set(key.toLowerCase(), value);
+		};
+		// Lane precedence mirrors `getPluginSettings`: the user lockfile store
+		// (`omp plugin config set`) first, then the active project's `.omp`
+		// lockfile and `plugin-overrides.json`, which shadow same-key settings.
+		// Resolve through getPluginsDir, whose `home` argument short-circuits
+		// the process resolver for isolated homes (tests pass a temp HOME); the
+		// no-arg form would always read the production home's lockfile.
+		const userLock = await readJsonFile(path.join(getPluginsDir(ctx.home), "omp-plugins.lock.json"));
+		applyFlat(flattenSettingsRecords(userLock?.settings));
+		const registryPath = await resolveActiveProjectRegistryPath(ctx.cwd);
+		if (registryPath !== null) {
+			const projectConfigDir = path.dirname(path.dirname(registryPath));
+			const projectLock = await readJsonFile(path.join(projectConfigDir, "omp-plugins.lock.json"));
+			applyFlat(flattenSettingsRecords(projectLock?.settings));
+			const overrides = await readJsonFile(path.join(projectConfigDir, "plugin-overrides.json"));
+			applyFlat(flattenSettingsRecords(overrides?.settings));
+		}
+		// Only the names the config actually references enter the map, keyed by
+		// the exact placeholder text, so expansion resolves them verbatim and
+		// unrelated plugin secrets never reach the environment surface. Setting
+		// keys match case-insensitively against the upper-cased placeholder.
+		for (const name of needed) {
+			// `name` is the regex capture, i.e. bare `OMP_SECRET_<KEY>` without
+			// the `${` the placeholder prefix constant carries.
+			const settingKey = name.slice("OMP_SECRET_".length).toLowerCase();
+			const resolved = flat.get(settingKey);
+			if (resolved !== undefined) extraEnv[name] = resolved;
+		}
+		return extraEnv;
+	} catch (err) {
+		logger.debug("loadPluginSettingSecretsForRoot failed", { error: String(err) });
+		return extraEnv;
+	}
+}
+
+/**
+ * Whether any string leaf still holds an unresolved `${OMP_SECRET_…}`
+ * placeholder after normal expansion — the skip-guard signal for servers whose
+ * secret could not be resolved. Deliberately narrow: `${VAR:-default}` literals
+ * (e.g. GHIDRA/JAVA_HOME machine defaults) are NOT flagged.
+ */
+export function containsUnresolvedSecretPlaceholder(value: unknown): boolean {
+	if (typeof value === "string") return value.includes(OMP_SECRET_PLACEHOLDER_PREFIX);
+	if (Array.isArray(value)) return value.some(v => containsUnresolvedSecretPlaceholder(v));
+	if (value !== null && typeof value === "object") {
+		return Object.values(value).some(v => containsUnresolvedSecretPlaceholder(v));
+	}
+	return false;
 }
 
 /** File extensions a `tools/` directory may hold: metadata (`.json`, `.md`) or executables. */
@@ -1050,6 +1249,35 @@ export function isUserConfigRoot(root: string): boolean {
 		configDir === normalizePathForComparison(getBaseConfigRoot()) ||
 		configDir === normalizePathForComparison(path.dirname(getPluginsDir()))
 	);
+}
+
+/**
+ * Whether `agentDir` belongs to the user config layout under `home` — that is,
+ * whether `~/.omp` (more precisely `<home>/<configDirName>`) is the active config
+ * root rather than a leftover the session has been redirected away from. Roots
+ * that live directly in the config root, such as the profile-independent
+ * `~/.omp/skills`, are loaded only while this holds: a profile switch,
+ * `PI_CODING_AGENT_DIR`, or an SDK session carrying its own `agentDir` redirects
+ * user config entirely, and reading the operator's config root anyway would
+ * resurrect files isolation exists to exclude.
+ *
+ * Lexical on purpose. Operators routinely symlink the agent dir at a vendored
+ * checkout (`~/.omp/agent` → a git worktree), and a realpath comparison would call
+ * that sanctioned layout "elsewhere", disabling the shared root for exactly the
+ * operators who depend on that symlink.
+ *
+ * `<home>/<configDirName>` is `getBaseConfigRoot()`'s expression with the
+ * session's own `home` substituted, so a session carrying a different `home`
+ * relocates the shared root along with every other user path it resolves.
+ *
+ * Strict, not at-or-below: an `agentDir` that *is* the config root (an exotic
+ * `PI_CODING_AGENT_DIR=<home>/.omp`) returns false, because its own `skills` child
+ * already IS the shared root and a second scan of the same directory would only
+ * duplicate every item in it.
+ */
+export function isAgentDirUnderHomeConfigRoot(home: string, agentDir: string): boolean {
+	const configRoot = path.join(home, getConfigDirName());
+	return isWithin(configRoot, agentDir) && !samePath(configRoot, agentDir);
 }
 
 /**

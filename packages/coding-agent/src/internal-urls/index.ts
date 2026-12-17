@@ -17,6 +17,8 @@ export * from "./git-protocol";
 export * from "./help-protocol";
 export * from "./history-protocol";
 export * from "./issue-pr-protocol";
+export * from "./knowledge-config";
+export * from "./knowledge-protocol";
 export * from "./local-protocol";
 export * from "./mcp-protocol";
 export * from "./memory-protocol";

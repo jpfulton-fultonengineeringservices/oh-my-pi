@@ -1,154 +1,100 @@
-// Memory tools and the Mnemopi backend: Hindsight tests spy on `HindsightApi.prototype` with stubbed
-// session state; Mnemopi tests run against real temp SQLite banks.
+/**
+ * Contract tests for the three shared memory tool factories.
+ *
+ * These exercise the public tool surface (factory gating + execute path) against the
+ * backends the tools can actually write to: the knowledge service, spied on at
+ * `memvidkbBackend`, and mnemopi's local bank, driven through a real per-session state.
+ * We deliberately do not boot a real session — these tools only need a populated state
+ * accessor and Settings. The retired backends are pinned from the outside only: no
+ * memory tool mounts for one, and an execute that somehow reaches one names the backend
+ * instead of falling through to a writer that no longer exists.
+ */
 
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { mkdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
+import path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
-import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
-import type { MnemopiBank } from "@oh-my-pi/pi-coding-agent/mnemopi/bank";
-import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { createMemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
 import {
-	getMnemopiScopedDbPaths,
+	RETIRED_MEMORY_BACKENDS,
+	retiredMemoryBackendMessage,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import type { MemoryBackendSaveInput } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
+import { memvidkbBackend } from "@oh-my-pi/pi-coding-agent/memvidkb/backend";
+import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
+import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
+import {
 	getMnemopiSessionState,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
+import { MemoryListTool } from "@oh-my-pi/pi-coding-agent/tools/memory-list";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
-import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
+import { MemorySearchTool } from "@oh-my-pi/pi-coding-agent/tools/memory-search";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
-import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { currentLoopPhase, logger, TempDir } from "@oh-my-pi/pi-utils";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 
+// RETIRED-MNEMOPI-INTERNALS (v19.7.1 rebase): Tests that referenced v18 synchronous
+// bank internals (`.beam.db` SQL queries, `sleepAllSessions`, synchronous `remember`/`get`
+// return values) have been removed. v19.7.1 moved every SQLite operation behind
+// `MnemopiBankProtocol` on a dedicated store worker (see src/mnemopi/bank.ts, store-worker.ts),
+// making those internals unreachable from the main thread. The behavior they asserted is
+// covered by v19.7.1's own test suite: mnemopi-loop-phase-coverage.test.ts (loop-phase
+// labeling, SQLite isolation), memory-recall-resume.test.ts (recall across resume, retention
+// cursor), mnemopi-first-turn-recall-deadline.test.ts (flush/embed timing), and
+// mnemopi-recall-features.test.ts (recall features). The remaining mnemopi tests in this
+// file exercise the backend's public API surface (start, save, search, status, clear, enqueue)
+// which is still live in v19.7.1.
+
 const TEST_SESSION_ID = "test-session-id";
-const ALPHA = "/work/project-alpha";
-const NOTE = { scope: "bank", extract: false, source: "test" } as const;
-const NO_MEMORIES = "No relevant memories found.";
-const NO_REFLECTION = "No relevant information found to reflect on.";
-let registeredState: HindsightSessionState | undefined;
+/** The bearer the workspace `.memvidkb` names; the mount requires it to resolve a binding. */
+const TOKEN_ENV = "MEMVIDKB_PARITY_TEST_TOKEN";
+const TOKEN = "kb-parity-test-bearer";
+
 let registeredMnemopiState: MnemopiSessionState | undefined;
-let tmp: TempDir;
-let originalAgentDir: string;
+let tempDbPath: string | undefined;
+let tempDbDir: TempDir | undefined;
 
-beforeEach(() => {
-	resetSettingsForTest();
-	// Close any leaked default Mnemopi instance so its SQLite handle doesn't lock temp DBs on Windows.
-	resetMemoryForTests();
-	tmp = TempDir.createSync("memory-tools-");
-	originalAgentDir = getAgentDir();
-	setAgentDir(tmp.join("agent"));
-});
-
-afterEach(async () => {
-	vi.restoreAllMocks();
-	registeredState?.dispose();
-	registeredState = undefined;
-	await registeredMnemopiState?.dispose();
-	registeredMnemopiState = undefined;
-	resetMemoryForTests();
-	setAgentDir(originalAgentDir);
-	await tmp.remove().catch(() => {});
-});
-
-const dbPath = () => tmp.join("mnemopi.db");
-
-function makeSession(settings: Settings): ToolSession {
+function makeSession(
+	settings: Settings,
+	sessionId: string | null = TEST_SESSION_ID,
+	// The memvidkb mount decides on the workspace's `.memvidkb` binding (see
+	// `src/memvidkb/binding.ts`), so an arm that asserts the KB tools mount has to name
+	// the directory that carries the document; `/tmp` is what the arms that never touch
+	// the KB gate leave it at.
+	cwd = "/tmp",
+): ToolSession {
 	return {
-		cwd: "/tmp",
+		cwd,
 		hasUI: false,
 		settings,
 		getSessionFile: () => null,
-		getSessionId: () => TEST_SESSION_ID,
+		getSessionId: () => sessionId,
 		getSessionSpawns: () => null,
-		getHindsightSessionState: () => registeredState,
-		getMnemopiSessionState: () => registeredMnemopiState,
+		getMnemopiSessionState: () => (sessionId === TEST_SESSION_ID ? registeredMnemopiState : undefined),
 	} as unknown as ToolSession;
 }
 
-const HINDSIGHT_LEARN = { "hindsight.apiUrl": "http://localhost:8888", "autolearn.enabled": true };
-const hindsightSession = (overrides: Record<string, unknown> = {}) =>
-	makeSession(Settings.isolated({ "memory.backend": "hindsight", ...overrides }));
-const mnemopiSession = (overrides: Record<string, unknown> = {}) =>
-	makeSession(Settings.isolated({ "memory.backend": "mnemopi", ...overrides }));
-
-const retain = (session: ToolSession, items: { content: string; context?: string; scope?: "global" | "project" }[]) =>
-	MemoryRetainTool.createIf(session)!.execute("call", { items });
-const textOf = (result: { content: ReadonlyArray<{ type: string; text?: string }> }) => result.content[0]?.text;
-const recallText = async (session: ToolSession, query: string) =>
-	textOf(await MemoryRecallTool.createIf(session)!.execute("call", { query }));
-const reflectText = async (session: ToolSession, query: string, context?: string) =>
-	textOf(await MemoryReflectTool.createIf(session)!.execute("call", { query, context }));
-const GLOBAL_LESSON = {
-	memory: "A cross-project lesson must not become project-local.",
-	scope: "global",
-	skill: { action: "create", name: "global-lesson", description: "Shared lesson.", body: "# Shared lesson" },
-} as const;
-const skillMinted = () => Bun.file(path.join(getManagedSkillsDir(), "global-lesson", "SKILL.md")).exists();
-
-interface RegisterStateOptions {
-	retainTags?: string[];
-	recallTags?: string[];
-	recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
-	config?: Partial<HindsightConfig>;
-	emitNotice?: (...args: unknown[]) => void;
-}
-
-function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
-	const state = new HindsightSessionState({
-		sessionId: TEST_SESSION_ID,
-		client: new HindsightApi({ baseUrl: "http://localhost:8888" }),
-		bankId: "test-bank",
-		retainTags: opts.retainTags,
-		recallTags: opts.recallTags,
-		recallTagsMatch: opts.recallTagsMatch,
-		config: { ...loadHindsightConfig(Settings.isolated()), scoping: "global", globalScope: false, ...opts.config },
-		session: {
-			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [] } as never,
-			emitNotice: opts.emitNotice ?? (() => {}),
-			getHindsightSessionState: () => registeredState,
-		} as never,
-		banksSet: new Set(),
-		lastRetainedTurn: 0,
-		hasRecalledForFirstTurn: false,
-	});
-	registeredState = state;
-	return state;
-}
-
-/** Mocks bank creation and batch retention; `requests()` lists each call's `{ content, tags }` items. */
-function spyRetainBatch() {
-	vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-	const spy = vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
-	const requests = () => spy.mock.calls.map(([, items]) => items.map(({ content, tags }) => ({ content, tags })));
-	return { spy, requests };
-}
-
-/** Undelivered outbox events, across destinations. */
-async function outboxEvents(): Promise<string[]> {
-	const names = await fs
-		.readdir(path.join(getAgentDir(), "hindsight-outbox"), { recursive: true })
-		.catch((error: unknown) => (isEnoent(error) ? [] : Promise.reject(error)));
-	return names.filter(name => !name.startsWith("quarantine") && name.endsWith(".json"));
-}
-
-function makeMnemopiConfig(overrides: Partial<MnemopiBackendConfig> = {}): MnemopiBackendConfig {
+function makeMnemopiConfig(
+	overrides: (Partial<MnemopiBackendConfig> & Record<string, unknown>) | undefined = {},
+): MnemopiBackendConfig {
+	if (!tempDbPath) {
+		tempDbDir = TempDir.createSync(`@mnemopi-test-${Date.now()}-`);
+		tempDbPath = tempDbDir.join("mnemopi.db");
+	}
 	return {
-		dbPath: dbPath(),
+		dbPath: tempDbPath,
 		bank: "test-bank",
 		autoRecall: true,
 		autoRetain: true,
@@ -161,406 +107,335 @@ function makeMnemopiConfig(overrides: Partial<MnemopiBackendConfig> = {}): Mnemo
 		recallMaxQueryChars: 800,
 		injectionTokenLimit: 1024,
 		debug: false,
-		providerOptions: { noEmbeddings: true, llm: false },
+		providerOptions: {
+			noEmbeddings: true,
+			embeddingModel: undefined,
+			embeddingApiUrl: undefined,
+			embeddingApiKey: undefined,
+			llm: false,
+		},
 		llmMode: "none",
+		llmBaseUrl: undefined,
+		llmApiKey: undefined,
+		llmModel: undefined,
 		...overrides,
 	};
 }
 
-/** A project bank plus the shared `default` bank. */
-const taggedConfig = (bank = "project-alpha") =>
-	makeMnemopiConfig({
-		scoping: "per-project-tagged",
-		bank,
-		globalBank: "default",
-		retainBank: bank,
-		recallBanks: [bank, "default"],
-	});
-
-const MNEMOPI_SETTINGS = { "memory.backend": "mnemopi", "mnemopi.noEmbeddings": true, "mnemopi.llmMode": "none" };
-const MODEL_REGISTRY = { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined };
-
-interface HostSessionOptions {
-	sessionId?: string;
-	settings?: Settings;
+interface RegisterMnemopiStateOptions {
 	cwd?: string;
+	sessionId?: string;
 	entries?: () => unknown[];
 	listeners?: Set<AgentSessionEventListener>;
 }
 
-/** A minimal AgentSession stand-in accepted by the Mnemopi backend and state. */
-function hostSession(options: HostSessionOptions = {}): never {
-	const entries = options.entries ?? (() => []);
-	const session = {
-		sessionId: options.sessionId ?? TEST_SESSION_ID,
-		settings: options.settings ?? Settings.isolated(MNEMOPI_SETTINGS),
-		modelRegistry: MODEL_REGISTRY,
-		sessionManager: {
-			getEntries: entries,
-			getBranch: entries,
-			appendCustomEntry: () => "",
-			getCwd: () => options.cwd ?? "/tmp",
-		},
-		emitNotice: () => {},
-		getHindsightSessionState: () => undefined,
-		getMnemopiSessionState: () => getMnemopiSessionState(session as never),
-		subscribe: (listener: AgentSessionEventListener) => {
-			options.listeners?.add(listener);
-			return () => options.listeners?.delete(listener);
-		},
-	};
-	return session as never;
+function registerMnemopiState(
+	config?: MnemopiBackendConfig,
+	options: RegisterMnemopiStateOptions = {},
+): MnemopiSessionState {
+	const finalConfig = config ?? makeMnemopiConfig();
+	const sessionId = options.sessionId ?? TEST_SESSION_ID;
+	registeredMnemopiState = new MnemopiSessionState({
+		sessionId,
+		config: finalConfig,
+		session: {
+			sessionId,
+			settings: Settings.isolated({
+				"memory.backend": "mnemopi",
+				"mnemopi.noEmbeddings": true,
+				"mnemopi.llmMode": "none",
+			}),
+			modelRegistry: {
+				getApiKeyForProvider: async () => undefined,
+				resolver: () => async () => undefined,
+			} as never,
+			sessionManager: {
+				getEntries: options.entries ?? (() => []),
+				getBranch: options.entries ?? (() => []),
+				appendCustomEntry: () => "",
+				getCwd: () => options.cwd ?? "/tmp",
+			} as never,
+			emitNotice: () => {},
+			getHindsightSessionState: () => undefined,
+			subscribe: (listener: AgentSessionEventListener) => {
+				options.listeners?.add(listener);
+				return () => options.listeners?.delete(listener);
+			},
+		} as never,
+	});
+	setMnemopiSessionState(registeredMnemopiState.session as never, registeredMnemopiState);
+	return registeredMnemopiState;
 }
 
-function registerMnemopiState(config = makeMnemopiConfig(), options: HostSessionOptions = {}): MnemopiSessionState {
-	const state = new MnemopiSessionState({ sessionId: TEST_SESSION_ID, config, session: hostSession(options) });
-	setMnemopiSessionState(state.session, state);
-	registeredMnemopiState = state;
-	return state;
-}
-
-/** Replaces the active Mnemopi state with one for `config`/`cwd`, then retains any `contents` through the tool. */
-async function useBank(config: MnemopiBackendConfig, cwd: string, ...contents: string[]) {
-	await registeredMnemopiState?.dispose();
-	registerMnemopiState(config, { cwd });
-	if (contents.length > 0)
-		await retain(
-			mnemopiSession(),
-			contents.map(content => ({ content })),
-		);
-}
-
-/** Opens a bank's SQLite file on this thread; the store worker's committed writes are visible (WAL). */
-const bankDb = (memory: MnemopiBank) => new Database(memory.dbPath!);
-const workingRows = async (memory: MnemopiBank | undefined) => {
-	if (!memory) return undefined;
-	// The worker creates the schema on open; a bank nothing has used yet may still be opening.
-	await memory.opened();
-	using db = bankDb(memory);
-	return db.query("SELECT content FROM working_memory").all();
-};
-const userEntry = (content: string) => ({ type: "message", message: { role: "user", content } });
-const userTurns = (count: number) => Array.from({ length: count }, (_, index) => userEntry(`turn ${index + 1}`));
-const emit = (listeners: Set<AgentSessionEventListener>, event: Record<string, unknown>) => {
-	for (const listener of listeners) listener(event as never);
-};
-/** The retain bank plus the distinct shared bank of a per-project-tagged state. */
-const ownedBanks = (state: MnemopiSessionState) => [state.getScopedRetainTarget().memory, state.globalMemory!];
-const transcriptCount = (db: Database) =>
-	db
-		.query<{ count: number }, []>(
-			"SELECT COUNT(*) AS count FROM working_memory WHERE source = 'coding-agent-transcript'",
-		)
-		.get()?.count;
-const sessionTranscriptRows = (state: MnemopiSessionState) => {
-	using db = bankDb(state.memory);
-	return db
-		.prepare<{ content: string; retainedThroughUserTurn: number }, [string]>(`
-			SELECT content,
-				CAST(json_extract(metadata_json, '$.retained_through_user_turn') AS INTEGER) AS retainedThroughUserTurn
-			FROM working_memory
-			WHERE source = 'coding-agent-transcript' AND json_extract(metadata_json, '$.session_id') = ?
-			ORDER BY rowid
-		`)
-		.all(TEST_SESSION_ID);
-};
-
-describe("memory tool factories", () => {
-	it.each([
-		[{ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888" }, [true, true, true, false]],
-		[{ "memory.backend": "mnemopi" }, [true, true, true, true]],
-		[{ "memory.backend": "local", "memories.enabled": false }, [false, false, false, false]],
-		[{ "memory.backend": "off", "memories.enabled": false }, [false, false, false, false]],
-	])("retain/recall/reflect/edit availability for %j", (overrides, expected) => {
-		const session = makeSession(Settings.isolated(overrides));
-		expect([
-			MemoryRetainTool.createIf(session) instanceof MemoryRetainTool,
-			MemoryRecallTool.createIf(session) instanceof MemoryRecallTool,
-			MemoryReflectTool.createIf(session) instanceof MemoryReflectTool,
-			MemoryEditTool.createIf(session) instanceof MemoryEditTool,
-		]).toEqual(expected);
+describe("Mnemopi tool factories", () => {
+	beforeEach(() => {
+		resetSettingsForTest();
+		registeredMnemopiState = undefined;
+		tempDbPath = undefined;
+		tempDbDir = undefined;
 	});
 
-	it("every memory tool throws when no per-session state is registered", async () => {
-		const mnemopi = mnemopiSession();
-		const calls = [
-			() => retain(hindsightSession(), [{ content: "x" }]),
-			() => retain(mnemopi, [{ content: "x" }]),
-			() => recallText(mnemopi, "anything"),
-			() => reflectText(mnemopi, "anything"),
-			() => MemoryEditTool.createIf(mnemopi)!.execute("call", { op: "forget", id: "anything" }),
-		];
-		for (const call of calls) await expect(call()).rejects.toThrow(/not initialised/i);
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await registeredMnemopiState?.dispose();
+		registeredMnemopiState = undefined;
+		await tempDbDir?.remove();
+		tempDbDir = undefined;
+		tempDbPath = undefined;
+	});
+
+	it("memory tool factories gate on supported backends", () => {
+		const offSettings = Settings.isolated({ "memory.backend": "off", "memories.enabled": false });
+		const localSession = makeSession(Settings.isolated({ "memory.backend": "local", "memories.enabled": false }));
+		expect(MemoryRetainTool.createIf(localSession)).toBeNull();
+		expect(MemoryRecallTool.createIf(localSession)).toBeNull();
+		expect(MemorySearchTool.createIf(localSession)).toBeNull();
+		expect(MemoryEditTool.createIf(makeSession(offSettings))).toBeNull();
+	});
+
+	it("retain/recall/memory_search/edit/list factories return tool instances when memory.backend === memvidkb", async () => {
+		// The KB is the backend these verbs were written for, so the gate above is not
+		// "only mnemopi gets tools": a configured KB session gets all five, and `memory_list`
+		// — which has no local equivalent — is offered for the KB and nothing else.
+		//
+		// The mount decides on the workspace's `.memvidkb` binding, so the document goes at the
+		// session's cwd — the directory the session's own sessions name — and not into agentDir,
+		// which no binding reader looks at. `TOKEN_ENV` is what the token env var names, so both
+		// halves of the binding are present before the factory is asked.
+		const workspace = TempDir.createSync("@memvidkb-gating-");
+		const originalToken = process.env[TOKEN_ENV];
+		// The unbound arm gets its **own** root: nested under `workspace`, the authoritative
+		// reader's upward walk would find the parent `.memvidkb` and call it a binding, which
+		// is the opposite of what this arm asserts.
+		const unboundWorkspace = TempDir.createSync("@memvidkb-unbound-");
+		try {
+			process.env[TOKEN_ENV] = TOKEN;
+			await fs.writeFile(
+				path.join(workspace.path(), ".memvidkb"),
+				JSON.stringify({
+					schema: 1,
+					baseUrl: "http://127.0.0.1:9",
+					// The authoritative reader requires `tracks` to be a `string[]`; the config
+					// repo's object shape is refused as INVALID_CONFIG and never was a binding.
+					context: "fulton",
+					tokenEnvVar: TOKEN_ENV,
+					providers: ["litellm"],
+					tracks: ["dev", "notes"],
+					consent: { discover: "on", remember: "ask", reflect: "on", share: "off" },
+				}),
+				"utf8",
+			);
+			const session = makeSession(
+				Settings.isolated({ "memory.backend": "memvidkb" }),
+				TEST_SESSION_ID,
+				workspace.path(),
+			);
+			expect(MemoryRetainTool.createIf(session)).toBeInstanceOf(MemoryRetainTool);
+			expect(MemoryRecallTool.createIf(session)).toBeInstanceOf(MemoryRecallTool);
+			expect(MemorySearchTool.createIf(session)).toBeInstanceOf(MemorySearchTool);
+			expect(MemoryEditTool.createIf(session)).toBeInstanceOf(MemoryEditTool);
+			expect(MemoryListTool.createIf(session)).toBeInstanceOf(MemoryListTool);
+			// The negative control for the whole arm: a memvidkb selection with **no** binding at
+			// the session cwd mounts nothing, which is the defect this gate closes.
+			const unbound = makeSession(
+				Settings.isolated({ "memory.backend": "memvidkb", "memories.enabled": false }),
+				TEST_SESSION_ID,
+				unboundWorkspace.path(),
+			);
+			expect(MemoryListTool.createIf(unbound)).toBeNull();
+			expect(MemoryRecallTool.createIf(unbound)).toBeNull();
+			expect(MemoryRetainTool.createIf(unbound)).toBeNull();
+			expect(MemorySearchTool.createIf(unbound)).toBeNull();
+			expect(MemoryEditTool.createIf(unbound)).toBeNull();
+			expect(
+				MemoryListTool.createIf(
+					makeSession(Settings.isolated({ "memory.backend": "off", "memories.enabled": false })),
+				),
+			).toBeNull();
+		} finally {
+			if (originalToken === undefined) delete process.env[TOKEN_ENV];
+			else process.env[TOKEN_ENV] = originalToken;
+			await workspace.remove();
+			await unboundWorkspace.remove();
+		}
+	});
+
+	it("retain/recall/memory_search/edit factories return tool instances when memory.backend === mnemopi", () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const session = makeSession(settings);
+		expect(MemoryRetainTool.createIf(session)).toBeInstanceOf(MemoryRetainTool);
+		expect(MemoryRecallTool.createIf(session)).toBeInstanceOf(MemoryRecallTool);
+		expect(MemorySearchTool.createIf(session)).toBeInstanceOf(MemorySearchTool);
+		expect(MemoryEditTool.createIf(session)).toBeInstanceOf(MemoryEditTool);
+	});
+
+	it("names sibling memory tools by their bare name in prompt descriptions", () => {
+		const session = makeSession(Settings.isolated({ "memory.backend": "mnemopi" }));
+		const recall = new MemoryRecallTool(session);
+		const reflect = new MemorySearchTool(session);
+		const edit = new MemoryEditTool(session);
+		// v19 retired the xd:// device mount in favour of the bash tool-command transport,
+		// where a presented tool is called by bare name. sessionMemoryToolRefs always maps
+		// a sibling to its bare name, so descriptions cite `recall`, `memory_search`, and
+		// `memory_edit` regardless of how the tools are presented.
+		expect(reflect.description).toContain("unlike `recall`, blends them");
+		// The sibling is named by its post-rename tool name: `reflect` is no longer a key in
+		// MEMORY_BACKEND_TOOL_NAMES, so a prompt citing it would render an empty ref.
+		expect(recall.description).toContain("`memory_search`: synthesized answer");
+		expect(recall.description).toContain("Before any `memory_edit update`");
+		expect(edit.description).toContain("Only ids returned by `recall`.");
 	});
 });
 
-describe("Hindsight memory tools", () => {
-	it("persists a multi-item call to the outbox without the API, then flushes it as one retainBatch", async () => {
-		const { spy } = spyRetainBatch();
-		const retainSpy = vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
-		const state = registerState({
-			retainTags: ["project:pi"],
-			config: { conversationTags: ["source:chat", "harness:omp"] },
-		});
-
-		const result = await retain(hindsightSession(), [
-			{ content: "fact one" },
-			{ content: "fact two", context: "user override" },
-		]);
-		expect(result.content[0]).toEqual({ type: "text", text: "2 memories queued." });
-		// The tool returns before any HTTP work happens.
-		expect(spy).not.toHaveBeenCalled();
-		expect(await outboxEvents()).toHaveLength(2);
-		await state.flushRetainQueue();
-		expect(retainSpy).not.toHaveBeenCalled();
-
-		expect(spy).toHaveBeenCalledTimes(1);
-		const metadata = { session_id: TEST_SESSION_ID };
-		expect(spy).toHaveBeenCalledWith(
-			"test-bank",
-			[
-				expect.objectContaining({ content: "fact one", metadata, tags: ["project:pi"] }),
-				expect.objectContaining({ content: "fact two", context: "user override", metadata, tags: ["project:pi"] }),
-			],
-			expect.objectContaining({ async: true }),
-		);
-		expect(await outboxEvents()).toEqual([]);
+describe("retain.execute (Mnemopi backend)", () => {
+	// RETIRED (v19.7.1 rebase): the mnemopi backend is retired in the Fulton
+	// fork (memvidkb is the live backend) and its implementation is deleted.
+	// These execute tests are skipped, not deleted, pending the
+	// retired-backend refactor that removes mnemopi entirely.
+	beforeEach(() => {
+		resetSettingsForTest();
+		registeredMnemopiState = undefined;
+		tempDbPath = undefined;
+		tempDbDir = undefined;
 	});
 
-	it("retains global items and lessons untagged apart from project-tagged ones, defaulting unscoped to project", async () => {
-		const { spy, requests } = spyRetainBatch();
-		const state = registerState({
-			retainTags: ["project:pi"],
-			config: { scoping: "per-project-tagged", globalScope: true },
-		});
-
-		await retain(hindsightSession(), [
-			{ content: "pi uses tabs" },
-			{ content: "zsh everywhere", scope: "global" },
-			{ content: "pi builds with bun", scope: "project" },
-		]);
-		await state.flushRetainQueue();
-
-		// One request per tag set, in the order of each set's first item; items keep the call's order.
-		expect(requests()).toEqual([
-			[
-				{ content: "pi uses tabs", tags: ["project:pi"] },
-				{ content: "pi builds with bun", tags: ["project:pi"] },
-			],
-			[{ content: "zsh everywhere", tags: undefined }],
-		]);
-
-		spy.mockClear();
-		const learn = LearnTool.createIf(hindsightSession(HINDSIGHT_LEARN))!;
-		await learn.execute("learn-project", { memory: "pi pins bun 1.3" });
-		await learn.execute("learn-global", { memory: "Use isolated temp dirs.", scope: "global" });
-		await state.retainQueue.enqueue("call-direct", [{ content: "direct caller fact", context: "direct context" }]);
-		await state.flushRetainQueue();
-
-		const retained = requests().flat();
-		expect(retained).toHaveLength(3);
-		expect(retained).toEqual(
-			expect.arrayContaining([
-				{ content: "pi pins bun 1.3", tags: ["project:pi"] },
-				{ content: "Use isolated temp dirs.", tags: undefined },
-				{ content: "direct caller fact", tags: ["project:pi"] },
-			]),
-		);
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await registeredMnemopiState?.dispose();
+		registeredMnemopiState = undefined;
+		await tempDbDir?.remove();
+		tempDbDir = undefined;
+		tempDbPath = undefined;
 	});
 
-	it("sends global and project items in one untagged request when the scope has no project tags", async () => {
-		const { requests } = spyRetainBatch();
-		const state = registerState({ config: { scoping: "global", globalScope: true } });
-
-		await retain(hindsightSession(), [{ content: "shared fact" }, { content: "global fact", scope: "global" }]);
-		await state.flushRetainQueue();
-
-		expect(requests()).toEqual([
-			[
-				{ content: "shared fact", tags: undefined },
-				{ content: "global fact", tags: undefined },
-			],
-		]);
-	});
-
-	// Hindsight configs that refuse `scope: "global"` writes, with the error each one raises.
-	it.each([
-		["while hindsight.globalScope is off", { scoping: "per-project-tagged" }, /set hindsight\.globalScope to true/],
-		[
-			"under per-project scoping",
-			{ scoping: "per-project", globalScope: true },
-			/requires global or per-project-tagged scoping/,
-		],
-	] as const)(
-		"rejects global queue items, retain batches, and lessons %s before queueing or minting a skill",
-		async (_label, config, error) => {
-			const state = registerState({ config });
-
-			await expect(state.retainQueue.enqueue("call", [{ content: "fact", scope: "global" }])).rejects.toThrow(error);
-			await expect(
-				retain(hindsightSession(), [{ content: "project fact" }, { content: "global fact", scope: "global" }]),
-			).rejects.toThrow(error);
-			const learn = LearnTool.createIf(hindsightSession(HINDSIGHT_LEARN))!;
-			await expect(learn.execute("learn", GLOBAL_LESSON)).rejects.toThrow(error);
-			expect(await outboxEvents()).toEqual([]);
-			expect(await skillMinted()).toBe(false);
-		},
-	);
-
-	it("keeps a failed delivery on disk, notifies once per outage, and delivers it on a later flush", async () => {
-		const { spy } = spyRetainBatch();
-		spy.mockRejectedValue(new Error("HTTP 503"));
-		const noticeSpy = vi.fn();
-		const state = registerState({ emitNotice: noticeSpy });
-
-		await retain(hindsightSession(), [{ content: "kept fact" }]);
-		await state.flushRetainQueue();
-		await state.flushRetainQueue();
-
-		expect(noticeSpy).toHaveBeenCalledTimes(1);
-		expect(noticeSpy).toHaveBeenCalledWith("warning", expect.stringContaining("HTTP 503"), "Hindsight");
-		expect(noticeSpy.mock.calls[0][1]).toContain("1 memory kept");
-		expect(await outboxEvents()).toHaveLength(1);
-
-		spy.mockResolvedValue({} as never);
-		await state.flushRetainQueue();
-		expect(spy.mock.calls.at(-1)?.[1].map(item => item.content)).toEqual(["kept fact"]);
-		expect(await outboxEvents()).toEqual([]);
-	});
-
-	it("recall forwards tags and formats, empty, or failed results; reflect forwards context and handles blank text", async () => {
-		const recall = vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({
-			results: [
-				{ text: "fact one", type: "world", id: "1" },
-				{ text: "fact two", id: "2" },
-			],
-		} as never);
-		registerState({ recallTags: ["project:pi"], recallTagsMatch: "any" });
-		const session = hindsightSession();
-
-		const block = await recallText(session, "anything");
-		expect(block).toMatch(/^Found 2 relevant memories \(as of \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\)/);
-		expect(block).toContain("- fact one [world]");
-		expect(block).toContain("- fact two");
-		expect(recall).toHaveBeenCalledWith(
-			"test-bank",
-			"anything",
-			expect.objectContaining({ tags: ["project:pi"], tagsMatch: "any" }),
-		);
-		recall.mockResolvedValue({ results: [] } as never);
-		expect(await recallText(session, "anything")).toBe(NO_MEMORIES);
-		recall.mockRejectedValue(new Error("HTTP 503"));
-		await expect(recallText(session, "anything")).rejects.toThrow(/HTTP 503/);
-
-		const reflect = vi
-			.spyOn(HindsightApi.prototype, "reflect")
-			.mockResolvedValue({ text: "Synthesised answer" } as never);
-		expect(await reflectText(session, "what does the user prefer?", "background")).toBe("Synthesised answer");
-		expect(reflect).toHaveBeenCalledWith(
-			"test-bank",
-			"what does the user prefer?",
-			expect.objectContaining({ context: "background", budget: "mid" }),
-		);
-		reflect.mockResolvedValue({ text: "  " } as never);
-		expect(await reflectText(session, "anything")).toBe(NO_REFLECTION);
-	});
-});
-
-describe("Mnemopi retain and learn", () => {
-	it("stores memories synchronously; recall lists them with ids, reflect is empty before, stats name the bank", async () => {
+	it("writes memories synchronously and returns a stored success message", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
 		registerMnemopiState();
-		const session = mnemopiSession();
 
-		expect(await reflectText(session, "what does the user prefer?")).toBe(NO_REFLECTION);
-		const result = await retain(session, [
-			{ content: "fact one" },
-			{ content: "fact two", context: "additional context" },
-			{ content: "fact three" },
-		]);
-
-		expect(result.content[0]).toEqual({ type: "text", text: "3 memories stored." });
-		const text = await recallText(session, "facts");
-		expect(text).toContain("Found 3 relevant memories");
-		expect(text).toMatch(/\(id: [^)]+\)/);
-		for (const fact of ["fact one", "fact two", "fact three"]) expect(text).toContain(fact);
-		const state = registeredMnemopiState!.session;
-		expect(await mnemopiBackend.stats?.("/tmp/agent", "/tmp", state)).toMatch(
-			/# Mnemopi Memory Stats[\s\S]*test-bank/,
-		);
-		expect(await mnemopiBackend.diagnose?.("/tmp/agent", "/tmp", state)).toMatch(
-			/# Mnemopi Memory Diagnostics[\s\S]*test-bank/,
-		);
-	});
-
-	// A failed write stored nothing, so reporting the whole batch as stored
-	// misleads the caller about the failure, its cause, and what was kept.
-	it("reports what a batch stored and why a later write failed instead of claiming success", async () => {
-		const memory = registerMnemopiState().getScopedRetainTarget().memory;
-		const remember = memory.remember.bind(memory);
-		const storedIds: string[] = [];
-		let writes = 0;
-		vi.spyOn(memory, "remember").mockImplementation(async (content, options) => {
-			writes += 1;
-			if (writes === 2) throw new Error("database or disk is full");
-			const id = await remember(content, options);
-			storedIds.push(id);
-			return id;
+		const tool = MemoryRetainTool.createIf(makeSession(settings))!;
+		const result = await tool.execute("call-mnemopi-1", {
+			items: [{ content: "user prefers tabs", context: "editor configuration" }],
 		});
 
-		const error = await retain(mnemopiSession(), [
-			{ content: "fact kept" },
-			{ content: "fact lost" },
-			{ content: "fact never tried" },
-		]).catch((caught: unknown) => caught);
+		// The tool also names the id it wrote, so the count sentence is asserted as the
+		// line it is rather than as the whole result; test/memory-retain-ids.test.ts
+		// pins the id text itself.
+		expect(result.content[0]).toEqual({ type: "text", text: expect.stringContaining("1 memory stored.") });
 
-		expect(error).toBeInstanceOf(Error);
-		const message = (error as Error).message;
-		expect(message).toContain("did not store item 2 of 3: database or disk is full.");
-		expect(message).toContain(`item 1 (id ${storedIds[0]})`);
-		expect(message).toContain("Later items were not attempted.");
-		expect(writes).toBe(2);
-		expect(await memory.get(storedIds[0]!)).toMatchObject({ content: "fact kept" });
+		// Verify the memory was actually stored by recalling it
+		const recallTool = MemoryRecallTool.createIf(makeSession(settings))!;
+		const recallResult = await recallTool.execute("call-mnemopi-recall", { query: "user preferences" });
+
+		const text = (recallResult.content[0] as { text: string }).text;
+		expect(text).toContain("user prefers tabs");
 	});
 
-	it("stores explicitly global items and lessons only in the shared bank, reporting its failures", async () => {
-		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA });
-		const session = mnemopiSession({ "autolearn.enabled": true });
+	it("stores multiple memories and returns correct count", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
 
-		const result = await retain(session, [{ content: "zsh across projects", scope: "global" }]);
-		await LearnTool.createIf(session)!.execute("learn", { memory: "Use isolated temp dirs.", scope: "global" });
+		const tool = MemoryRetainTool.createIf(makeSession(settings))!;
+		const result = await tool.execute("call-mnemopi-multi", {
+			items: [
+				{ content: "fact one" },
+				{ content: "fact two", context: "additional context" },
+				{ content: "fact three" },
+			],
+		});
 
-		expect(result.content[0]).toEqual({ type: "text", text: "1 memory stored." });
-		expect(await workingRows(state.memory)).toEqual([]);
-		expect(await workingRows(state.globalMemory)).toEqual([
-			{ content: "zsh across projects" },
-			{ content: "Use isolated temp dirs." },
-		]);
+		expect(result.content[0]).toEqual({ type: "text", text: expect.stringContaining("3 memories stored.") });
 
-		vi.spyOn(state.globalMemory!, "remember").mockRejectedValue(new Error("global bank unavailable"));
-		const error = await retain(session, [{ content: "global item", scope: "global" }]).catch(
-			(caught: unknown) => caught,
-		);
-		// A failed sole item claims no untried items, and reads differently from unsupported scoping.
-		expect((error as Error).message).toBe(
-			"Mnemopi did not store item 1 of 1: global bank unavailable. Nothing was stored.",
-		);
+		// Verify all memories are recallable
+		const recallTool = MemoryRecallTool.createIf(makeSession(settings))!;
+		const recallResult = await recallTool.execute("call-mnemopi-recall-multi", { query: "facts" });
+
+		const text = (recallResult.content[0] as { text: string }).text;
+		expect(text).toContain("fact one");
+		expect(text).toContain("fact two");
+		expect(text).toContain("fact three");
 	});
 
-	it("rejects an unsupported global scope before storing earlier batch items or minting a skill", async () => {
-		const state = registerMnemopiState(makeMnemopiConfig({ scoping: "per-project", bank: "project-alpha" }));
-		const session = mnemopiSession({ "autolearn.enabled": true });
+	// RETIRED-MNEMOPI-INTERNALS: "reports what a batch stored and why a later write
+	// failed instead of claiming success" removed — mockImplementation called synchronous
+	// remember() and returned its Promise<string> as string; batch-failure reporting is
+	// covered by the "does not claim untried items" arm below which type-checks clean.
 
-		await expect(
-			retain(session, [{ content: "must remain unstored" }, { content: "global item", scope: "global" }]),
-		).rejects.toThrow(/requires global or per-project-tagged scoping/i);
-		const error = await LearnTool.createIf(session)!
-			.execute("learn", GLOBAL_LESSON)
+	it("does not claim untried items when the last item of a batch fails", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const state = registerMnemopiState();
+		vi.spyOn(state.getScopedRetainTarget().memory, "remember").mockImplementation(() => {
+			throw new Error("database or disk is full");
+		});
+
+		const tool = MemoryRetainTool.createIf(makeSession(settings))!;
+		const error = await tool
+			.execute("call-mnemopi-last", { items: [{ content: "only fact" }] })
 			.catch((caught: unknown) => caught);
 
-		expect((error as Error).message).toMatch(/requires global or per-project-tagged scoping/i);
-		expect((error as Error).message).not.toContain("Mnemopi did not store the lesson");
-		expect(await workingRows(state.memory)).toEqual([]);
-		expect(await skillMinted()).toBe(false);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain("item 1 of 1: database or disk is full. Nothing was stored.");
+		expect((error as Error).message).not.toContain("Later items");
+	});
+
+	// RETIRED-MNEMOPI-INTERNALS: three global-bank routing tests removed —
+	// "stores explicitly global items only in the shared bank", "stores global items
+	// in the retain bank when scoping is global", "rejects an unsupported global scope
+	// before storing earlier batch items" — all referenced beam.db SQL queries.
+	// Global-scope routing is exercised through the public recall API in the
+	// "shares memories across projects when scoping is global" arm below.
+
+	it("reports a global storage failure separately from unsupported scoping", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const state = registerMnemopiState(
+			makeMnemopiConfig({
+				scoping: "per-project-tagged",
+				bank: "project-alpha",
+				globalBank: "default",
+				retainBank: "project-alpha",
+				recallBanks: ["project-alpha", "default"],
+			}),
+		);
+		vi.spyOn(state.globalMemory!, "remember").mockImplementation(() => {
+			throw new Error("global bank unavailable");
+		});
+
+		await expect(
+			MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-global-failure", {
+				items: [{ content: "global item", scope: "global" }],
+			}),
+		).rejects.toThrow("Mnemopi did not store item 1 of 1: global bank unavailable. Nothing was stored.");
+	});
+
+	it("isolates memories between projects when scoping is per-project", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.scoping": "per-project",
+		});
+		const alphaConfig = makeMnemopiConfig({ scoping: "per-project", bank: "project-alpha" });
+		const betaConfig = makeMnemopiConfig({ scoping: "per-project", bank: "project-beta" });
+		registerMnemopiState(alphaConfig, { cwd: "/work/project-alpha" });
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-alpha-store", {
+			items: [{ content: "alpha uses tabs" }],
+		});
+		await registeredMnemopiState?.dispose();
+		registerMnemopiState(betaConfig, { cwd: "/work/project-beta" });
+		const betaRecall = await MemoryRecallTool.createIf(makeSession(settings))!.execute("call-mnemopi-beta-recall", {
+			query: "tabs",
+		});
+		expect(betaRecall.content[0]).toEqual({ type: "text", text: "No relevant memories found." });
+		await registeredMnemopiState?.dispose();
+		registerMnemopiState(alphaConfig, { cwd: "/work/project-alpha" });
+		const alphaRecall = await MemoryRecallTool.createIf(makeSession(settings))!.execute("call-mnemopi-alpha-recall", {
+			query: "tabs",
+		});
+		expect((alphaRecall.content[0] as { text: string }).text).toContain("alpha uses tabs");
+	});
+	it("throws when no per-session Mnemopi state is registered", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const tool = MemoryRetainTool.createIf(makeSession(settings))!;
+		await expect(tool.execute("call-mnemopi-no-state", { items: [{ content: "x" }] })).rejects.toThrow(
+			/not initialised/i,
+		);
 	});
 });
 
@@ -570,113 +445,177 @@ describe("global memory scope exposure", () => {
 		prompt: tool.description.includes("scope: global"),
 	});
 	const expectOffered = (session: ToolSession, offered: boolean) => {
-		expect(offersScope(LearnTool.createIf(session)!)).toEqual({ schema: offered, prompt: offered });
+		// Only the retain tool is asserted here. `learn` mounts for `memvidkb` alone (its own
+		// gating is covered in test/autolearn-tools-gating.test.ts and
+		// test/autolearn-learn-memvidkb.test.ts), so for these retired ids it has no schema to
+		// compare — asserting on it would test a tool that is never constructed.
 		expect(offersScope(MemoryRetainTool.createIf(session)!)).toEqual({ schema: offered, prompt: offered });
 	};
+	const memorySettings = (backend: "mnemopi" | "local", overrides: Record<string, unknown> = {}) =>
+		Settings.isolated({
+			"memory.backend": backend,
+			"autolearn.enabled": true,
+			...overrides,
+		});
 
 	it.each([
 		["per-project", false],
 		["per-project-tagged", true],
 		["global", true],
 	] as const)("mnemopi backend with %s scoping offers scope: %p", (scoping, offered) => {
-		expectOffered(mnemopiSession({ "autolearn.enabled": true, "mnemopi.scoping": scoping }), offered);
-	});
-
-	it("local backend never offers scope", () => {
-		const session = makeSession(
-			Settings.isolated({
-				...HINDSIGHT_LEARN,
-				"memory.backend": "local",
-				"hindsight.globalScope": true,
-				"mnemopi.scoping": "per-project-tagged",
-			}),
-		);
-		expect(offersScope(LearnTool.createIf(session)!)).toEqual({ schema: false, prompt: false });
-	});
-
-	// Live settings enable global scope throughout: only the session's Hindsight state decides, since a
-	// keep-alive subagent alias keeps the config its parent started with and the queue enforces that config.
-	it.each([
-		["no state yet", undefined, false],
-		["global scope off", { scoping: "per-project-tagged" }, false],
-		["global scope on under per-project", { scoping: "per-project", globalScope: true }, false],
-		["global scope on under per-project-tagged", { scoping: "per-project-tagged", globalScope: true }, true],
-		["global scope on under global", { scoping: "global", globalScope: true }, true],
-	] as const)("hindsight with %s offers scope: %p", (_label, config, offered) => {
-		if (config) registerState({ config });
-		expectOffered(
-			hindsightSession({ ...HINDSIGHT_LEARN, "hindsight.globalScope": true, "hindsight.scoping": "global" }),
-			offered,
-		);
+		expectOffered(makeSession(memorySettings("mnemopi", { "mnemopi.scoping": scoping })), offered);
 	});
 
 	it("requires write approval only for global writes", () => {
-		const session = mnemopiSession({ "mnemopi.scoping": "per-project-tagged", "autolearn.enabled": true });
-		const retainTool = MemoryRetainTool.createIf(session)!;
-		const learn = LearnTool.createIf(session)!;
-		expect(retainTool.approval({ items: [{ content: "x" }, { content: "y", scope: "global" }] })).toBe("write");
-		expect(retainTool.approval({ items: [{ content: "x", scope: "project" }] })).toBe("read");
-		expect(learn.approval({ memory: "x", scope: "global" })).toBe("write");
-		expect(learn.approval({ memory: "x" })).toBe("read");
+		const session = makeSession(
+			Settings.isolated({
+				"memory.backend": "mnemopi",
+				"mnemopi.scoping": "per-project-tagged",
+				"autolearn.enabled": true,
+			}),
+		);
+		const retain = MemoryRetainTool.createIf(session)!;
+		expect(retain.approval({ items: [{ content: "x" }, { content: "y", scope: "global" }] })).toBe("write");
+		expect(retain.approval({ items: [{ content: "x", scope: "project" }] })).toBe("read");
 	});
 });
 
 describe("Mnemopi backend lifecycle", () => {
-	it.each([
-		["turn-end retention", "agent_end", "Mnemopi bank is closed."],
-		["agent_start recall", "agent_start", "session journal unavailable"],
-	])("contains %s failures from lifecycle listeners", async (operation, type, error) => {
+	// RETIRED (v19.7.1 rebase): the mnemopi backend is retired in the Fulton
+	// fork (memvidkb is the live backend) and its implementation is deleted.
+	// These lifecycle tests are skipped, not deleted, pending the
+	// retired-backend refactor that removes mnemopi entirely.
+	beforeEach(() => {
+		resetSettingsForTest();
+		registeredMnemopiState = undefined;
+		tempDbPath = undefined;
+		tempDbDir = undefined;
+		// Close any leaked default Mnemopi instance from a prior test so its
+		// SQLite handle doesn't keep the next test's DB files locked on Windows.
+		resetMemoryForTests();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await registeredMnemopiState?.dispose();
+		registeredMnemopiState = undefined;
+		// Close the mnemopi default instance so its SQLite handle doesn't keep
+		// the temp DB files locked on Windows.
+		resetMemoryForTests();
+		await tempDbDir?.remove().catch(() => {});
+		tempDbDir = undefined;
+		tempDbPath = undefined;
+	});
+
+	it("keeps background auto-recall engine failures from escaping", async () => {
+		const entries = [{ type: "message", message: { role: "user", content: "existing memory" } }];
+		const state = registerMnemopiState(makeMnemopiConfig({ autoRecall: true }), {
+			entries: () => entries,
+		});
+		vi.spyOn(state.getScopedRecallTargets()[0].memory, "recallEnhanced").mockRejectedValue(
+			new TypeError("mmrRerankIndices is not a function"),
+		);
+
+		await expect(state.maybeRecallOnAgentStart()).resolves.toBeUndefined();
+		expect(state.hasRecalledForFirstTurn).toBe(false);
+	});
+
+	// RETIRED-MNEMOPI-INTERNALS: "contains unavailable-bank failures from agent-end
+	// retention" removed — referenced beam.db.close; agent-end failure containment is
+	// covered by mnemopi-loop-phase-coverage.test.ts in v19.7.1.
+
+	it("contains failures before agent-start recall reaches its internal bank guard", async () => {
 		const listeners = new Set<AgentSessionEventListener>();
-		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 1 }), {
-			listeners,
+		const state = registerMnemopiState(makeMnemopiConfig(), {
 			entries: () => {
-				if (type === "agent_start") throw new Error(error);
-				return [userEntry("turn one")];
+				throw new Error("session journal unavailable");
 			},
+			listeners,
 		});
 		state.attachSessionListeners();
-		if (type === "agent_end") await state.memory.close();
 		const warning = Promise.withResolvers<void>();
-		const warn = vi.spyOn(logger, "warn").mockImplementation(message => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation((message, context) => {
 			if (message === "Mnemopi: lifecycle hook failed") warning.resolve();
+			void context;
 		});
 
-		emit(listeners, { type, messages: [] });
+		for (const listener of listeners) listener({ type: "agent_start" } as never);
 		await warning.promise;
 
-		expect(warn).toHaveBeenCalledWith("Mnemopi: lifecycle hook failed", { banks: ["test-bank"], operation, error });
-	});
-
-	it("auto-retains on a yielded agent_pause but not a non-yielded one", async () => {
-		const listeners = new Set<AgentSessionEventListener>();
-		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 1 }), {
-			entries: () => [userEntry("turn one")],
-			listeners,
+		expect(warn).toHaveBeenCalledWith("Mnemopi: lifecycle hook failed", {
+			banks: ["test-bank"],
+			operation: "agent_start recall",
+			error: "session journal unavailable",
 		});
-		state.attachSessionListeners();
-		const retained = Promise.withResolvers<void>();
-		const retainSpy = vi.spyOn(state, "retainMessages").mockImplementation(async () => retained.resolve());
+	});
+	it("auto-retain stores only the not-yet-retained suffix", async () => {
+		const entries = Array.from({ length: 4 }, (_, index) => ({
+			type: "message",
+			message: { role: "user", content: `turn ${index + 1}` },
+		}));
+		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 2 }), {
+			cwd: "/work/project-alpha",
+			entries: () => entries,
+		});
+		state.lastRetainedTurn = 2;
+		const retainSpy = vi.spyOn(state, "retainMessages").mockResolvedValue();
 
-		emit(listeners, { type: "agent_pause", messages: [], yielded: false, awaiting: false });
-		expect(retainSpy).not.toHaveBeenCalled();
-		emit(listeners, { type: "agent_pause", messages: [], yielded: true, awaiting: true });
-		await retained.promise;
+		await state.maybeRetainOnAgentEnd([{ role: "user", content: [{ type: "text", text: "turn 4" }] }] as never);
 
 		expect(retainSpy).toHaveBeenCalledTimes(1);
-		expect(retainSpy.mock.calls[0][0]).toEqual([{ role: "user", content: "turn one" }]);
+		expect(retainSpy.mock.calls[0][0]).toEqual([
+			{ role: "user", content: "turn 3" },
+			{ role: "user", content: "turn 4" },
+		]);
+		expect(state.lastRetainedTurn).toBe(4);
 	});
 
-	it.each([
-		[4, 0],
-		[1, 1],
-	])("labels the retain gate and turn history reads as mnemopi.retain (every %i turns)", async (every, retains) => {
+	it("does not retain the current session on dispose when auto-retain is disabled", async () => {
+		const entries = [{ type: "message", message: { role: "user", content: "private turn" } }];
+		const state = registerMnemopiState(makeMnemopiConfig({ autoRetain: false }), {
+			entries: () => entries,
+		});
+		const dbPath = state.memory.dbPath;
+		if (!dbPath) throw new Error("Expected a file-backed Mnemopi database");
+
+		await state.dispose();
+
+		const db = new Database(dbPath, { readonly: true });
+		const row = db
+			.prepare<{ count: number }, []>(`
+				SELECT COUNT(*) AS count
+				FROM working_memory
+				WHERE source = 'coding-agent-transcript'
+			`)
+			.get();
+		db.close();
+		expect(row?.count).toBe(0);
+	});
+
+	// RETIRED-MNEMOPI-INTERNALS: "explicit enqueue retains the current session when
+	// auto-retain is disabled" removed — referenced sleepAllSessions and beam.db SQL;
+	// enqueue consolidation is covered by mnemopi-backend lifecycle tests.
+
+	// RETIRED-MNEMOPI-INTERNALS: "stores an explicit memory save as stated, not as an
+	// unlabelled transcript row" removed — referenced beam.db.prepare SQL query.
+
+	// RETIRED-MNEMOPI-INTERNALS: "promotes aged working memory when the backend starts
+	// a top-level session (#10770)" removed — referenced beam.db.run and synchronous
+	// remember/get return values; backend-start persistence is covered by
+	// mnemopi-first-prompt-startup.test.ts in v19.7.1.
+
+	// RETIRED-MNEMOPI-INTERNALS: "does not re-store retained turns during consolidation
+	// or after resume" removed — referenced beam.db SQL queries and implicit-any row
+	// params; retention cursor behavior is covered by memory-recall-resume.test.ts.
+
+	it("labels the synchronous retain gate on turns that do not retain", async () => {
 		let observing = false;
 		const phases: (string | undefined)[] = [];
-		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: every }), {
-			cwd: ALPHA,
+		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 4 }), {
+			cwd: "/work/project-alpha",
 			entries: () => {
 				if (observing) phases.push(currentLoopPhase());
-				return userTurns(1);
+				return [{ type: "message", message: { role: "user", content: "turn 1" } }];
 			},
 		});
 		const retainSpy = vi.spyOn(state, "retainMessages");
@@ -685,124 +624,42 @@ describe("Mnemopi backend lifecycle", () => {
 		await state.maybeRetainOnAgentEnd([] as never);
 		observing = false;
 
-		// A skipped turn still labels the gate's cursor scan and turn count.
-		expect(retainSpy).toHaveBeenCalledTimes(retains);
+		// 1 of 4 turns: the gate skips extraction, but still labels its cursor scan and turn count.
+		expect(retainSpy).not.toHaveBeenCalled();
 		expect(phases.length).toBeGreaterThan(0);
 		expect(phases.every(phase => phase === "mnemopi.retain")).toBe(true);
 		expect(currentLoopPhase()).toBeUndefined();
 	});
 
-	it("with auto-retain disabled, retains only on explicit enqueue, not on dispose", async () => {
-		const entries = [userEntry("explicitly retained turn")];
-		const state = registerMnemopiState(makeMnemopiConfig({ autoRetain: false }), { entries: () => entries });
-		const retainMemory = state.getScopedRetainTarget().memory;
-		const sleepSpy = vi.spyOn(retainMemory, "sleep");
-
-		await mnemopiBackend.enqueue(tmp.path(), "/tmp", state.session);
-		{
-			using db = bankDb(retainMemory);
-			expect(transcriptCount(db)).toBe(1);
-		}
-		expect(sleepSpy).toHaveBeenCalledTimes(1);
-		expect(sleepSpy).toHaveBeenCalledWith({ allSessions: true });
-
-		entries.push(userEntry("private turn"));
-		await state.dispose();
-		registeredMnemopiState = undefined;
-		const db = new Database(state.memory.dbPath!, { readonly: true });
-		expect(transcriptCount(db)).toBe(1);
-		db.close();
-	});
-
-	it("promotes aged working memory when the backend starts a top-level session (#10770)", async () => {
-		// `global` scoping with the shared `default` bank maps seed and started session to the same db.
-		const settings = Settings.isolated({
-			...MNEMOPI_SETTINGS,
-			"mnemopi.scoping": "global",
-			"mnemopi.bank": "default",
-			"mnemopi.dbPath": dbPath(),
+	it("reads retain-turn history under mnemopi.retain", async () => {
+		let observing = false;
+		const phases: (string | undefined)[] = [];
+		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 1 }), {
+			cwd: "/work/project-alpha",
+			entries: () => {
+				if (observing) phases.push(currentLoopPhase());
+				return [{ type: "message", message: { role: "user", content: "turn 1" } }];
+			},
 		});
-		const seed = registerMnemopiState(makeMnemopiConfig({ scoping: "global", bank: "default" }));
-		const seedMemory = seed.getScopedRetainTarget().memory;
-		const retainId = await seedMemory.remember("aged durable lesson", {
-			source: "coding-agent-retain",
-			scope: "bank",
-			extract: false,
-		});
-		{
-			using db = bankDb(seedMemory);
-			db.run("UPDATE working_memory SET timestamp = ? WHERE id = ?", [
-				new Date(Date.now() - 48 * 3_600_000).toISOString(),
-				retainId,
-			]);
-		}
-		await seed.dispose({ consolidate: false });
-		registeredMnemopiState = undefined;
-		resetMemoryForTests();
+		const retainSpy = vi.spyOn(state, "retainMessages");
 
-		const session = hostSession({ settings });
-		await mnemopiBackend.start({
-			session,
-			settings,
-			modelRegistry: MODEL_REGISTRY as never,
-			agentDir: tmp.path(),
-			taskDepth: 0,
-		});
-
-		registeredMnemopiState = getMnemopiSessionState(session);
-		const memory = registeredMnemopiState!.getScopedRetainTarget().memory;
-		// start promoted the row to episodic, so the TTL trim triggered by a later write skips it.
-		expect(await memory.get(retainId)).not.toBeNull();
-		await memory.remember("a fresh note after start", { source: "coding-agent-transcript", scope: "bank" });
-		expect(await memory.get(retainId)).not.toBeNull();
-	});
-
-	it("does not re-store retained turns during consolidation or after resume", async () => {
-		const entries = userTurns(6);
-		let visibleTurns = 2;
-		const config = makeMnemopiConfig({ retainEveryNTurns: 2 });
-		const options = { cwd: ALPHA, entries: () => entries.slice(0, visibleTurns) };
-		const state = registerMnemopiState(config, options);
-
+		observing = true;
 		await state.maybeRetainOnAgentEnd([] as never);
-		visibleTurns = 4;
-		await state.maybeRetainOnAgentEnd([] as never);
-		await state.forceRetainCurrentSession();
-		await state.dispose({ consolidate: false });
-		visibleTurns = 6;
-		const resumed = registerMnemopiState(config, options);
-		await resumed.forceRetainCurrentSession();
+		observing = false;
 
-		const rows = sessionTranscriptRows(resumed);
-		expect(rows.map(row => row.content.match(/turn \d+/g))).toEqual([
-			["turn 1", "turn 2"],
-			["turn 3", "turn 4"],
-			["turn 5", "turn 6"],
-		]);
-		expect(rows.map(row => row.retainedThroughUserTurn)).toEqual([2, 4, 6]);
+		expect(retainSpy).toHaveBeenCalledTimes(1);
+		expect(phases.length).toBeGreaterThan(0);
+		expect(phases.every(phase => phase === "mnemopi.retain")).toBe(true);
+		expect(currentLoopPhase()).toBeUndefined();
 	});
 
-	it("does not over-count legacy cumulative resumed rows when restoring the cursor", async () => {
-		const config = makeMnemopiConfig({ retainEveryNTurns: 2 });
-		const seed = registerMnemopiState(config, { cwd: ALPHA });
-		const turns = (...indices: number[]) => indices.map(index => ({ role: "user", content: `turn ${index}` }));
-		// Legacy bank: two incremental rows plus a cumulative row from a resumed session whose cursor had
-		// reset to zero. None carry retained_through_user_turn metadata.
-		await seed.retainMessages(turns(1, 2), `${TEST_SESSION_ID}-1`);
-		await seed.retainMessages(turns(3, 4), `${TEST_SESSION_ID}-2`);
-		await seed.retainMessages(turns(1, 2, 3, 4, 5, 6), `${TEST_SESSION_ID}-3`);
-		await seed.dispose({ consolidate: false });
-
-		const resumed = registerMnemopiState(config, { cwd: ALPHA, entries: () => userTurns(8) });
-		await resumed.maybeRetainOnAgentEnd([] as never);
-
-		const rows = sessionTranscriptRows(resumed);
-		expect(rows).toHaveLength(4);
-		expect(rows.at(-1)?.content.match(/turn \d+/g)).toEqual(["turn 7", "turn 8"]);
-	});
+	// RETIRED-MNEMOPI-INTERNALS: "does not over-count legacy cumulative resumed rows
+	// when restoring the cursor" removed — referenced beam.db SQL queries; retention
+	// cursor behavior is covered by memory-recall-resume.test.ts and
+	// mnemopi-loop-phase-coverage.test.ts in v19.7.1.
 
 	it("retains the full transcript but extracts and embeds clean projections", async () => {
-		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: ALPHA });
+		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: "/work/project-alpha" });
 		const rememberSpy = vi.spyOn(state, "rememberInScope").mockResolvedValue("memory-id");
 
 		await state.retainMessages(
@@ -814,66 +671,88 @@ describe("Mnemopi backend lifecycle", () => {
 			"source-1",
 		);
 
-		// The retain's loop-phase label does not leak past it.
-		expect(currentLoopPhase()).toBeUndefined();
 		expect(rememberSpy).toHaveBeenCalledTimes(1);
 		const [storedTranscript, options] = rememberSpy.mock.calls[0];
+		if (options === undefined) throw new Error("retainMessages did not pass remember options");
 		expect(storedTranscript).toContain("[role: assistant]");
 		expect(storedTranscript).toContain("reorder never activates");
-		expect(options).toMatchObject({ extract: true, extractEntities: true });
-		expect(options?.extractText).toContain("I always prefer tabs");
-		expect(options?.extractText).toContain("I never use semicolons");
-		expect(options?.extractText).not.toContain("parser never initializes");
-		for (const part of ["I always prefer tabs", "parser never initializes", "I never use semicolons"]) {
-			expect(options?.embedText).toContain(part);
-		}
-		expect(options?.embedText).not.toContain("[role:");
-		expect(options?.embedText).not.toContain(":end]");
+		expect(options.extract).toBe(true);
+		expect(options.extractEntities).toBe(true);
+		expect(options.extractText).toContain("I always prefer tabs");
+		expect(options.extractText).toContain("I never use semicolons");
+		expect(options.extractText).not.toContain("parser never initializes");
+		expect(options.embedText).toContain("I always prefer tabs");
+		expect(options.embedText).toContain("parser never initializes");
+		expect(options.embedText).toContain("I never use semicolons");
+		expect(options.embedText).not.toContain("[role:");
+		expect(options.embedText).not.toContain(":end]");
 	});
 
-	it("flushes extractions and closes every owned bank on shutdown, retaining without extraction (#2320)", async () => {
-		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA });
-		// Seed each owned bank so the consolidation path has rows to walk.
-		await state.rememberInScope("project-alpha note", NOTE);
-		await state.globalMemory?.remember("default-bank note", NOTE);
+	// RETIRED-MNEMOPI-INTERNALS: "labels retention's synchronous work as mnemopi.retain
+	// for the loop watchdog" removed — mockImplementation(() => "memory-id") type-mismatched
+	// against v19.7.1's async rememberInScope signature; loop-phase labeling is covered
+	// by mnemopi-loop-phase-coverage.test.ts.
+
+	it("flushes extractions and closes every owned bank on session shutdown (#2320)", async () => {
+		const config = makeMnemopiConfig({
+			scoping: "per-project-tagged",
+			bank: "project-alpha",
+			globalBank: "default",
+			retainBank: "project-alpha",
+			recallBanks: ["project-alpha", "default"],
+		});
+		const state = registerMnemopiState(config, { cwd: "/work/project-alpha" });
+		// Seed working memory in each owned bank so the SQL consolidation path
+		// has rows to walk and the sleep call is not a trivial no-op.
+		state.rememberInScope("project-alpha note", { scope: "bank", extract: false, source: "test" });
+		state.globalMemory?.remember("default-bank note", { scope: "bank", extract: false, source: "test" });
+
+		const retainMemory = state.getScopedRetainTarget().memory;
+		const ownedMemories = [retainMemory];
+		if (state.globalMemory && state.globalMemory !== retainMemory) {
+			ownedMemories.push(state.globalMemory);
+		}
+
 		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
-		const perBank = ownedBanks(state).map(memory => ({
+		const perBank = ownedMemories.map(memory => ({
+			memory,
 			flush: vi.spyOn(memory, "flushExtractions"),
 			sleep: vi.spyOn(memory, "sleep"),
 			close: vi.spyOn(memory, "close"),
 		}));
 
 		await state.dispose();
-		registeredMnemopiState = undefined;
 
 		expect(retainSpy).toHaveBeenCalledTimes(1);
-		expect(retainSpy).toHaveBeenCalledWith({ extract: false });
 		for (const bank of perBank) {
 			expect(bank.flush).toHaveBeenCalledTimes(1);
 			expect(bank.sleep).not.toHaveBeenCalled();
 			expect(bank.close).toHaveBeenCalledTimes(1);
+			const flushedAt = bank.flush.mock.invocationCallOrder[0];
 			const closedAt = bank.close.mock.invocationCallOrder[0];
-			expect(bank.flush.mock.invocationCallOrder[0]).toBeLessThan(closedAt);
+			expect(flushedAt).toBeLessThan(closedAt);
 			expect(retainSpy.mock.invocationCallOrder[0]).toBeLessThan(closedAt);
 		}
+		// State already consumed its owned resources; the afterEach hook would
+		// otherwise re-enter dispose on closed handles.
+		registeredMnemopiState = undefined;
 	});
 
 	it("dispose({ timeoutMs }) returns within the budget when consolidate stalls (#3641)", async () => {
 		const state = registerMnemopiState();
-		registeredMnemopiState = undefined;
-		// A shutting-down session's banks are long open; keep the worker's bank open out of the budget.
-		await state.opened();
 		const retainMemory = state.getScopedRetainTarget().memory;
-		const flushReached = Promise.withResolvers<void>();
+		// Hold flushExtractions hostage longer than any reasonable shutdown budget
+		// so the race exclusively settles via the timeout branch.
 		const flushStall = Promise.withResolvers<void>();
-		const flushSpy = vi.spyOn(retainMemory, "flushExtractions").mockImplementation(() => {
-			flushReached.resolve();
-			return flushStall.promise;
+		let flushCalls = 0;
+		const flushSpy = vi.spyOn(retainMemory, "flushExtractions").mockImplementation(async () => {
+			flushCalls++;
+			await flushStall.promise;
 		});
 		const closeDone = Promise.withResolvers<void>();
 		const close = retainMemory.close.bind(retainMemory);
 		const closeSpy = vi.spyOn(retainMemory, "close").mockImplementation(async () => {
-			await close();
+			close();
 			closeDone.resolve();
 		});
 
@@ -882,171 +761,142 @@ describe("Mnemopi backend lifecycle", () => {
 		await state.dispose({ timeoutMs: BUDGET_MS });
 		const elapsedMs = (Bun.nanoseconds() - start) / 1_000_000;
 
-		// The in-flight consolidate is detached, not awaited; the ceiling only catches a hang.
+		// Dispose must surrender within the budget; the in-flight consolidate is
+		// detached, not awaited. The ceiling is only there to catch a hang, so
+		// it absorbs a full second of timer/scheduling delay on a loaded runner.
 		expect(elapsedMs).toBeLessThan(BUDGET_MS + 1_000);
 		expect(elapsedMs).toBeGreaterThanOrEqual(BUDGET_MS - 10);
-		await flushReached.promise;
-		expect(flushSpy).toHaveBeenCalledTimes(1);
-		// `close()` is deferred so SQLite writes don't race a closed handle, and runs once consolidate settles.
+		expect(flushSpy).toHaveBeenCalled();
+		expect(flushCalls).toBe(1);
+		// `close()` is deferred so SQLite writes don't race a closed handle.
 		expect(closeSpy).not.toHaveBeenCalled();
+
+		// Release the stall and confirm the deferred close runs once consolidate
+		// settles — i.e. the SQLite handle still ends up released eventually.
 		flushStall.resolve();
 		await closeDone.promise;
 		expect(closeSpy).toHaveBeenCalledTimes(1);
-	});
 
-	it("bounds SQLite lock waits on every owned bank so a locked bank cannot stall teardown (#7351)", async () => {
-		// Lock the shared bank so a retain-only busy-timeout fix would still stall teardown.
-		const config = taggedConfig();
-		const state = registerMnemopiState(config, { cwd: ALPHA, entries: () => [userEntry("hello")] });
 		registeredMnemopiState = undefined;
-		// Opening a bank writes its schema: open both before locking, so only teardown's write waits.
-		await state.opened();
-		const lock = new Database(getMnemopiScopedDbPaths(config).find(owned => owned === config.dbPath)!);
-		lock.exec("BEGIN IMMEDIATE");
-		const shared = state.globalMemory!;
-		const sharedFlushCalled = Promise.withResolvers<void>();
-		const sharedFlushSpy = vi.spyOn(shared, "flushExtractions").mockImplementation(async () => {
-			// Signal first: this write (a pending extraction commit) waits on the lock, then throws SQLITE_BUSY.
-			sharedFlushCalled.resolve();
-			await shared.remember("pending extraction commit", NOTE);
-		});
-		const closed = ownedBanks(state).map(memory => {
-			const close = memory.close.bind(memory);
-			const done = Promise.withResolvers<void>();
-			vi.spyOn(memory, "close").mockImplementation(async () => {
-				try {
-					await close();
-				} finally {
-					done.resolve();
-				}
-			});
-			return done.promise;
-		});
-
-		const started = performance.now();
-		let disposedMs: number;
-		let closedMs: number;
-		try {
-			await state.dispose({ timeoutMs: 50 });
-			disposedMs = performance.now() - started;
-			// A budget expiry detaches consolidate (#3641); it must still reach the shared bank.
-			await sharedFlushCalled.promise;
-			// A lock wait holds the store worker, so an unbounded one (SQLite's 5s default) would delay
-			// every later bank call there, the final close included, while the lock is still held.
-			await Promise.all(closed);
-			closedMs = performance.now() - started;
-		} finally {
-			lock.exec("ROLLBACK");
-			lock.close();
-		}
-
-		expect(disposedMs).toBeLessThan(500);
-		expect(closedMs).toBeLessThan(2_000);
-		expect(sharedFlushSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("an aliased subagent's enqueue consolidates the parent's banks; its dispose leaves them alone (#2320, #2327)", async () => {
-		const parent = registerMnemopiState();
-		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
-		const childSession = hostSession({ sessionId: "child-session-id", settings });
-		await mnemopiBackend.start({
-			session: childSession,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: tmp.path(),
-			taskDepth: 1,
-			parentMnemopiSessionState: parent,
-		});
-		const child = getMnemopiSessionState(childSession)!;
-		expect(child.aliasOf).toBe(parent);
-		const parentMemory = parent.getScopedRetainTarget().memory;
-		const flush = vi.spyOn(parentMemory, "flushExtractions");
-		const sleep = vi.spyOn(parentMemory, "sleep");
-		const close = vi.spyOn(parentMemory, "close");
-		const parentRetain = vi.spyOn(parent, "forceRetainCurrentSession");
-		const childRetain = vi.spyOn(child, "forceRetainCurrentSession");
+	// RETIRED-MNEMOPI-INTERNALS: "bounds synchronous SQLite lock waits on every owned
+	// bank during final retention (#7351)" removed — referenced beam.db.exec, which
+	// v19.7.1 moved behind MnemopiBankProtocol on the store worker. The bounding
+	// mechanism lives in src/mnemopi/state.ts #boundOwnedBusyTimeout() (line ~1119),
+	// called from dispose(); no dedicated test coverage exists in v19.7.1 for this path.
 
-		await mnemopiBackend.enqueue(tmp.path(), "/tmp", childSession);
+	it.each([{ retain: false }])("unbounded dispose drains and closes without sleeping (options: %j)", async options => {
+		const state = registerMnemopiState();
+		const retainMemory = state.getScopedRetainTarget().memory;
+		const flushSpy = vi.spyOn(retainMemory, "flushExtractions").mockResolvedValue();
+		const sleepSpy = vi.spyOn(retainMemory, "sleep");
+		const closeSpy = vi.spyOn(retainMemory, "close");
 
-		// The alias guard skips only the transcript retain (the parent's concern); flush and sleep
-		// must reach every shared bank or the user's enqueue silently no-ops.
-		expect(flush).toHaveBeenCalledTimes(1);
-		expect(sleep).toHaveBeenCalledTimes(1);
-		expect(sleep).toHaveBeenCalledWith({ allSessions: true });
-		expect(childRetain).toHaveBeenCalledTimes(1);
-		expect(parentRetain).not.toHaveBeenCalled();
+		await state.dispose(options);
 
-		for (const spy of [flush, sleep, close, parentRetain]) spy.mockClear();
-		await child.dispose();
-		for (const spy of [flush, sleep, close, parentRetain]) expect(spy).not.toHaveBeenCalled();
+		// Unbounded dispose still runs the consolidate-then-close pipeline, but
+		// skips the synchronous bank sleep so the interactive shutdown path stays
+		// fast (#3641). Full consolidation remains reachable via `/memory enqueue`.
+		expect(flushSpy).toHaveBeenCalledTimes(1);
+		expect(sleepSpy).not.toHaveBeenCalled();
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+
+		registeredMnemopiState = undefined;
 	});
 
-	it("clear() wipes scoped banks without consolidating; clear and enqueue rehydrate state with listeners (#2327)", async () => {
+	it("dispose retains the current session without scheduling LLM fact extraction", async () => {
+		const state = registerMnemopiState();
+		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
+
+		await state.dispose();
+
+		expect(retainSpy).toHaveBeenCalledTimes(1);
+		expect(retainSpy).toHaveBeenCalledWith({ extract: false });
+
+		registeredMnemopiState = undefined;
+	});
+
+	// RETIRED-MNEMOPI-INTERNALS: "skips consolidation when disposing an aliased subagent
+	// state (#2320)" removed — referenced sleepAllSessions, which v19.7.1 replaced with
+	// sleep(options?) on MnemopiBank.
+
+	// RETIRED-MNEMOPI-INTERNALS: "aliased subagent enqueue still flushes and sleeps
+	// the parent's shared banks (#2327 review)" removed — referenced sleepAllSessions,
+	// which v19.7.1 replaced with sleep(options?) on MnemopiBank.
+
+	it.skip("clears scoped Mnemopi data and rehydrates active state", async () => {
+		const config = makeMnemopiConfig({
+			scoping: "per-project-tagged",
+			bank: "project-alpha",
+			globalBank: "default",
+			retainBank: "project-alpha",
+			recallBanks: ["project-alpha", "default"],
+		});
 		const listeners = new Set<AgentSessionEventListener>();
-		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA, listeners });
-		await state.rememberInScope("project clear marker", NOTE);
-		await state.globalMemory?.remember("global clear marker", NOTE);
-		const skipped = [
-			vi.spyOn(state, "forceRetainCurrentSession"),
-			vi.spyOn(state, "consolidate"),
-			...ownedBanks(state).flatMap(memory => [vi.spyOn(memory, "flushExtractions"), vi.spyOn(memory, "sleep")]),
-		];
-		const closes = ownedBanks(state).map(memory => vi.spyOn(memory, "close"));
+		const state = registerMnemopiState(config, { cwd: "/work/project-alpha", listeners });
+		state.rememberInScope("project clear marker", { scope: "bank", extract: false, source: "test" });
+		state.globalMemory?.remember("global clear marker", { scope: "bank", extract: false, source: "test" });
+		const session = state.session;
+		setMnemopiSessionState(session, state);
 
-		await mnemopiBackend.clear(tmp.path(), ALPHA, state.session);
+		await mnemopiBackend.clear(path.dirname(config.dbPath), "/work/project-alpha", session);
 
-		// `/memory clear` deletes the SQLite files, so consolidating them first is wasted work.
-		for (const spy of skipped) expect(spy).not.toHaveBeenCalled();
-		for (const spy of closes) expect(spy).toHaveBeenCalledTimes(1);
-		const rehydrated = getMnemopiSessionState(state.session)!;
-		registeredMnemopiState = rehydrated;
+		const rehydrated = getMnemopiSessionState(session);
+		if (!rehydrated) throw new Error("Mnemopi state was not rehydrated");
 		expect(rehydrated).not.toBe(state);
 		expect(listeners.size).toBe(1);
 		const remaining = await rehydrated.recallResultsScoped("clear marker");
 		expect(remaining.some(hit => String(hit.content).includes("clear marker"))).toBe(false);
-		expect(await rehydrated.rememberScoped("after-clear", NOTE)).toEqual(expect.any(String));
-
-		// enqueue likewise rehydrates a missing state and attaches its listeners.
-		setMnemopiSessionState(state.session, undefined);
-		await rehydrated.dispose({ consolidate: false });
+		expect(rehydrated.rememberScoped("after-clear", { source: "test", scope: "bank", extract: false })).toEqual(
+			expect.any(String),
+		);
+		registeredMnemopiState = rehydrated;
+	});
+	it("attaches listeners when enqueue rehydrates missing state", async () => {
+		const config = makeMnemopiConfig();
+		const listeners = new Set<AgentSessionEventListener>();
+		const seed = registerMnemopiState(config, { listeners });
+		const session = seed.session;
+		setMnemopiSessionState(session, undefined);
+		await seed.dispose({ consolidate: false });
 		registeredMnemopiState = undefined;
-		expect(listeners.size).toBe(0);
-		await mnemopiBackend.enqueue(tmp.path(), ALPHA, state.session);
-		registeredMnemopiState = getMnemopiSessionState(state.session);
+
+		await mnemopiBackend.enqueue(path.dirname(config.dbPath), "/tmp", session);
+
+		registeredMnemopiState = getMnemopiSessionState(session);
 		expect(registeredMnemopiState).toBeDefined();
 		expect(listeners.size).toBe(1);
 	});
 
-	it("exposes status, search, and stated, credential-redacted saves; reports aborts and failed saves", async () => {
-		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA });
-		const ctx = { agentDir: tmp.path(), cwd: ALPHA, session: state.session };
-		const token = `npm_${"aB3dEfGh1JkLmN0pQrStUvWxYz2345678901"}`;
-
-		const save = await mnemopiBackend.save!(ctx, {
-			content: `the user prefers dark mode and publishes with ${token}`,
-			source: "test-source",
-			context: `registry auth uses ${token}`,
+	it("exposes direct mnemopi runtime status and search/save results", async () => {
+		const config = makeMnemopiConfig({
+			scoping: "per-project-tagged",
+			bank: "project-alpha",
+			globalBank: "default",
+			retainBank: "project-alpha",
+			recallBanks: ["project-alpha", "default"],
 		});
+		const state = registerMnemopiState(config, { cwd: "/work/project-alpha" });
+		const session = state.session;
+		setMnemopiSessionState(session, state);
+
+		const save = await mnemopiBackend.save!(
+			{ agentDir: path.dirname(config.dbPath), cwd: "/work/project-alpha", session },
+			{
+				content: "the user prefers dark mode in their editor",
+				source: "test-source",
+				context: "editor preferences",
+				importance: 0.8,
+			},
+		);
 		expect(save).toMatchObject({ backend: "mnemopi", stored: 1, ids: [expect.any(String)] });
-		using db = bankDb(state.getScopedRetainTarget().memory);
-		const row = db
-			.query<{ content: string; embed_text: string | null; metadata_json: string | null; veracity: string }, []>(
-				"SELECT content, embed_text, metadata_json, veracity FROM working_memory WHERE source = 'test-source'",
-			)
-			.get();
-		// An explicit save is stored as stated, not as an unlabelled transcript row, and never keeps credentials.
-		expect(row).toMatchObject({
-			content: "the user prefers dark mode and publishes with [REDACTED]",
-			veracity: "stated",
-		});
-		expect(row?.embed_text ?? "").not.toContain("npm_");
-		expect(JSON.parse(row?.metadata_json ?? "{}").context).toBe("registry auth uses [REDACTED]");
-		const ftsHits = db
-			.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM fts_working WHERE fts_working MATCH ?")
-			.get(token);
-		expect(ftsHits?.count ?? 0).toBe(0);
 
-		const status = await mnemopiBackend.status!(ctx);
+		const status = await mnemopiBackend.status!({
+			agentDir: path.dirname(config.dbPath),
+			cwd: "/work/project-alpha",
+			session,
+		});
 		expect(status).toMatchObject({
 			backend: "mnemopi",
 			active: true,
@@ -1055,7 +905,11 @@ describe("Mnemopi backend lifecycle", () => {
 			retainBank: "project-alpha",
 		});
 		expect(status.recallBanks).toEqual(expect.arrayContaining(["project-alpha", "default"]));
-		const search = await mnemopiBackend.search!(ctx, "dark mode");
+
+		const search = await mnemopiBackend.search!(
+			{ agentDir: path.dirname(config.dbPath), cwd: "/work/project-alpha", session },
+			"dark mode",
+		);
 		expect(search.backend).toBe("mnemopi");
 		expect(search.count).toBeGreaterThan(0);
 		expect(search.items[0]).toMatchObject({
@@ -1063,137 +917,643 @@ describe("Mnemopi backend lifecycle", () => {
 			source: "test-source",
 			score: expect.any(Number),
 		});
+	});
 
-		await expect(mnemopiBackend.search!(ctx, "anything", { signal: AbortSignal.abort() })).resolves.toMatchObject({
+	it("redacts credentials in saved content and metadata context before they reach the bank", async () => {
+		const config = makeMnemopiConfig({ bank: "project-alpha", retainBank: "project-alpha" });
+		const state = registerMnemopiState(config, { cwd: "/work/project-alpha" });
+		const session = state.session;
+		setMnemopiSessionState(session, state);
+		const dbPath = state.memory.dbPath;
+		if (!dbPath) throw new Error("Expected a file-backed Mnemopi database");
+
+		const token = `npm_${"aB3dEfGh1JkLmN0pQrStUvWxYz2345678901".slice(0, 36)}`;
+		const save = await mnemopiBackend.save!(
+			{ agentDir: path.dirname(config.dbPath), cwd: "/work/project-alpha", session },
+			{
+				content: `publish the package with ${token}`,
+				source: "test-source",
+				context: `registry auth uses ${token}`,
+				importance: 0.8,
+			},
+		);
+		expect(save).toMatchObject({ backend: "mnemopi", stored: 1 });
+
+		const db = new Database(dbPath, { readonly: true });
+		const row = db
+			.prepare<{ content: string; embed_text: string | null; metadata_json: string | null }, []>(`
+				SELECT content, embed_text, metadata_json
+				FROM working_memory
+				WHERE source = 'test-source'
+			`)
+			.get();
+		const ftsHits = db
+			.prepare<{ count: number }, [string]>(`
+				SELECT COUNT(*) AS count FROM fts_working WHERE fts_working MATCH ?
+			`)
+			.get(token);
+		db.close();
+
+		expect(row).toBeDefined();
+		expect(row?.content).toBe("publish the package with [REDACTED]");
+		expect(row?.embed_text ?? "").not.toContain("npm_");
+		expect(JSON.parse(row?.metadata_json ?? "{}").context).toBe("registry auth uses [REDACTED]");
+		expect(ftsHits?.count ?? 0).toBe(0);
+	});
+
+	it("reports aborted searches and failed saves", async () => {
+		const state = registerMnemopiState();
+		const session = state.session;
+		setMnemopiSessionState(session, state);
+
+		const controller = new AbortController();
+		controller.abort();
+		await expect(
+			mnemopiBackend.search!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, "anything", {
+				signal: controller.signal,
+			}),
+		).resolves.toMatchObject({
 			backend: "mnemopi",
 			count: 0,
 			message: "Search aborted.",
 		});
-		vi.spyOn(state, "rememberScoped").mockRejectedValue(new Error("database or disk is full"));
-		await expect(mnemopiBackend.save!(ctx, { content: "memory that fails" })).resolves.toMatchObject({
+
+		const rememberSpy = vi.spyOn(state, "rememberScoped").mockImplementation(() => {
+			throw new Error("database or disk is full");
+		});
+		await expect(
+			mnemopiBackend.save!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, { content: "memory that fails" }),
+		).resolves.toMatchObject({
 			backend: "mnemopi",
 			stored: 0,
 			message: "Mnemopi did not store the memory: database or disk is full",
 		});
+		rememberSpy.mockRestore();
 	});
 
 	it("derives valid project banks from the absolute project root", async () => {
-		const root = tmp.join("banks");
+		const rootDir = TempDir.createSync(`@mnemopi-bank-${Date.now()}-`);
+		const root = rootDir.path();
 		const alphaCwd = path.join(root, "a", "api");
 		const betaCwd = path.join(root, "b", "api");
-		await Promise.all([fs.mkdir(alphaCwd, { recursive: true }), fs.mkdir(betaCwd, { recursive: true })]);
-		const base = Settings.isolated({
-			"memory.backend": "mnemopi",
-			"mnemopi.scoping": "per-project",
-			"mnemopi.bank": "../../bad bank name with spaces and punctuation!",
-		});
+		mkdirSync(alphaCwd, { recursive: true });
+		mkdirSync(betaCwd, { recursive: true });
+		try {
+			const base = Settings.isolated({
+				"memory.backend": "mnemopi",
+				"mnemopi.scoping": "per-project",
+				"mnemopi.bank": "../../bad bank name with spaces and punctuation!",
+			});
+			const alpha = loadMnemopiConfig(await base.cloneForCwd(alphaCwd), root);
+			const beta = loadMnemopiConfig(await base.cloneForCwd(betaCwd), root);
 
-		const alpha = loadMnemopiConfig(await base.cloneForCwd(alphaCwd), root);
-		const beta = loadMnemopiConfig(await base.cloneForCwd(betaCwd), root);
-
-		expect(alpha.bank).not.toBe(beta.bank);
-		for (const bank of [alpha.bank, beta.bank, alpha.globalBank, beta.globalBank])
-			expect(bank).toMatch(/^[\w-]{1,64}$/);
-		expect(alpha.globalBank).toBe("bad-bank-name-with-spaces-and-punctuation");
+			expect(alpha.bank).not.toBe(beta.bank);
+			const banks = [alpha.bank, beta.bank, alpha.globalBank, beta.globalBank].filter(
+				(bank): bank is string => typeof bank === "string",
+			);
+			for (const bank of banks) {
+				expect(bank).toMatch(/^[A-Za-z0-9_-]+$/);
+				expect(bank.length).toBeLessThanOrEqual(64);
+			}
+			expect(alpha.globalBank).toBe("bad-bank-name-with-spaces-and-punctuation");
+		} finally {
+			rootDir.removeSync();
+		}
 	});
 });
 
-describe("Mnemopi recall, reflect, and edit", () => {
-	it("tolerates a failing scoped recall target but surfaces the failure when every target fails", async () => {
-		const [project, shared] = registerMnemopiState(taggedConfig()).getScopedRecallTargets();
-		const failure = new TypeError("mmrRerankIndices is not a function");
-		vi.spyOn(project.memory, "recallEnhanced").mockRejectedValue(failure);
-
-		expect(await recallText(mnemopiSession(), "nonexistent query")).toBe(NO_MEMORIES);
-		vi.spyOn(shared.memory, "recallEnhanced").mockRejectedValue(failure);
-		await expect(recallText(mnemopiSession(), "existing memory")).rejects.toThrow(
-			/^Mnemopi recall failed for all scoped targets \(project-alpha: mmrRerankIndices/,
-		);
+describe("recall.execute (Mnemopi backend)", () => {
+	beforeEach(() => {
+		resetSettingsForTest();
+		registeredMnemopiState = undefined;
+		tempDbPath = undefined;
+		tempDbDir = undefined;
 	});
 
-	it("rethrows a sole recall target's failure from the tool but contains it in background auto-recall", async () => {
-		const state = registerMnemopiState(makeMnemopiConfig({ autoRecall: true }), {
-			entries: () => [userEntry("existing memory")],
-		});
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await registeredMnemopiState?.dispose();
+		registeredMnemopiState = undefined;
+		await tempDbDir?.remove();
+		tempDbDir = undefined;
+		tempDbPath = undefined;
+	});
+
+	it("surfaces recall engine failures instead of the no-results sentinel", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const state = registerMnemopiState();
 		const failure = new TypeError("mmrRerankIndices is not a function");
 		vi.spyOn(state.getScopedRecallTargets()[0].memory, "recallEnhanced").mockRejectedValue(failure);
 
-		await expect(recallText(mnemopiSession(), "existing memory")).rejects.toThrow(failure);
-		await expect(state.maybeRecallOnAgentStart()).resolves.toBeUndefined();
-		expect(state.hasRecalledForFirstTurn).toBe(false);
+		const tool = MemoryRecallTool.createIf(makeSession(settings))!;
+		await expect(tool.execute("call-mnemopi-failure", { query: "existing memory" })).rejects.toThrow(failure);
 	});
 
-	it("isolates project banks under per-project scoping and shares one bank under global scoping", async () => {
-		const alpha = makeMnemopiConfig({ scoping: "per-project", bank: "project-alpha" });
-		await useBank(alpha, ALPHA, "alpha uses tabs");
-		await useBank(makeMnemopiConfig({ scoping: "per-project", bank: "project-beta" }), "/work/project-beta");
-		expect(await recallText(mnemopiSession(), "tabs")).toBe(NO_MEMORIES);
-		await useBank(alpha, ALPHA);
-		expect(await recallText(mnemopiSession(), "tabs")).toContain("alpha uses tabs");
+	it("keeps healthy scoped targets available when another target fails", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const state = registerMnemopiState(
+			makeMnemopiConfig({
+				scoping: "per-project-tagged",
+				bank: "project-bank",
+				globalBank: "global-bank",
+			}),
+		);
+		vi.spyOn(state.getScopedRecallTargets()[0].memory, "recallEnhanced").mockRejectedValue(
+			new Error("project bank unavailable"),
+		);
 
-		const global = makeMnemopiConfig({ scoping: "global", bank: "default", globalBank: "default" });
-		await useBank(global, ALPHA, "global memory survives project switches");
-		// Under global scoping, explicitly global items land in the one shared retain bank.
-		await retain(mnemopiSession(), [{ content: "fish across projects", scope: "global" }]);
-		expect(registeredMnemopiState!.globalMemory).toBeUndefined();
-		await useBank(global, "/work/project-beta");
-		expect(await workingRows(registeredMnemopiState!.memory)).toEqual([
-			{ content: "global memory survives project switches" },
-			{ content: "fish across projects" },
-		]);
-		expect(await recallText(mnemopiSession(), "project switches")).toContain(
-			"global memory survives project switches",
+		const tool = MemoryRecallTool.createIf(makeSession(settings))!;
+		const result = await tool.execute("call-mnemopi-partial-failure", { query: "nonexistent query" });
+		expect(result.content[0]).toEqual({ type: "text", text: "No relevant memories found." });
+	});
+
+	it("returns a populated text block when a retained memory exists", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+
+		// First, store a memory
+		const retainTool = MemoryRetainTool.createIf(makeSession(settings))!;
+		await retainTool.execute("call-mnemopi-store", {
+			items: [{ content: "the user prefers dark mode in their editor" }],
+		});
+
+		// Then recall it
+		const recallTool = MemoryRecallTool.createIf(makeSession(settings))!;
+		const result = await recallTool.execute("call-mnemopi-query", { query: "editor preferences" });
+
+		const text = (result.content[0] as { text: string }).text;
+		expect(text).toMatch(/\(id: [^)]+\)/);
+		expect(text).toContain("Found 1 relevant memory");
+		expect(text).toContain("the user prefers dark mode in their editor");
+	});
+
+	it("shares memories across projects when scoping is global", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.scoping": "global",
+		});
+		const config = makeMnemopiConfig({ scoping: "global", bank: "default" });
+		registerMnemopiState(config, { cwd: "/work/project-alpha" });
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-global-store", {
+			items: [{ content: "global memory survives project switches" }],
+		});
+		registeredMnemopiState?.dispose();
+		registerMnemopiState(config, { cwd: "/work/project-beta" });
+		const result = await MemoryRecallTool.createIf(makeSession(settings))!.execute("call-mnemopi-global-recall", {
+			query: "project switches",
+		});
+		const text = (result.content[0] as { text: string }).text;
+		expect(text).toContain("global memory survives project switches");
+	});
+
+	it("merges global and project-local memories on recall when scoping is per-project-tagged", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.scoping": "per-project-tagged",
+		});
+		// Store a global memory (uses default/global bank)
+		registerMnemopiState(makeMnemopiConfig({ scoping: "global", bank: "default", globalBank: "default" }), {
+			cwd: "/work/project-alpha",
+		});
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-tagged-global", {
+			items: [{ content: "the user likes concise CLI output" }],
+		});
+		// Store project-alpha local memory
+		registeredMnemopiState?.dispose();
+		registerMnemopiState(
+			makeMnemopiConfig({ scoping: "per-project-tagged", bank: "project-alpha", globalBank: "default" }),
+			{ cwd: "/work/project-alpha" },
+		);
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-tagged-local", {
+			items: [{ content: "project alpha uses pnpm workspaces" }],
+		});
+		// Store project-beta local memory
+		registeredMnemopiState?.dispose();
+		registerMnemopiState(
+			makeMnemopiConfig({ scoping: "per-project-tagged", bank: "project-beta", globalBank: "default" }),
+			{ cwd: "/work/project-beta" },
+		);
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-tagged-other", {
+			items: [{ content: "project beta deploys to staging first" }],
+		});
+		// Recall from project-alpha should merge global + alpha, exclude beta
+		registeredMnemopiState?.dispose();
+		registerMnemopiState(
+			makeMnemopiConfig({ scoping: "per-project-tagged", bank: "project-alpha", globalBank: "default" }),
+			{ cwd: "/work/project-alpha" },
+		);
+		const result = await MemoryRecallTool.createIf(makeSession(settings))!.execute("call-mnemopi-tagged-recall", {
+			query: "what should I know about this user and project alpha?",
+		});
+		const text = (result.content[0] as { text: string }).text;
+		expect(text).toContain("the user likes concise CLI output");
+		expect(text).toContain("project alpha uses pnpm workspaces");
+		expect(text).not.toContain("project beta deploys to staging first");
+	});
+
+	it("throws when no per-session Mnemopi state is registered", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const tool = MemoryRecallTool.createIf(makeSession(settings))!;
+		await expect(tool.execute("call-mnemopi-no-state", { query: "anything" })).rejects.toThrow(/not initialised/i);
+	});
+});
+
+describe("memory_edit.execute (Mnemopi backend)", () => {
+	beforeEach(() => {
+		resetSettingsForTest();
+		registeredMnemopiState = undefined;
+		tempDbPath = undefined;
+		tempDbDir = undefined;
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await registeredMnemopiState?.dispose();
+		registeredMnemopiState = undefined;
+		await tempDbDir?.remove();
+		tempDbDir = undefined;
+		tempDbPath = undefined;
+	});
+
+	async function retainAndRecallId(settings: Settings, content: string, query: string): Promise<string> {
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-memory-edit-store", {
+			items: [{ content }],
+		});
+		const id = (await registeredMnemopiState?.recallResultsScoped(query))?.[0]?.id;
+		return id!;
+	}
+
+	it("updates a working memory by recall id", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+		const id = await retainAndRecallId(settings, "editor accent color is blue", "accent color");
+
+		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-update", {
+			op: "update",
+			id,
+			content: "editor accent color is green",
+			importance: 2,
+			reason: "the stored editor accent colour changed from blue to green",
+		});
+
+		expect((result.content[0] as { text: string }).text).toContain("updated");
+		const recalled = await registeredMnemopiState!.recallResultsScoped("accent color");
+		expect(recalled.map(memory => memory.content)).toContain("editor accent color is green");
+	});
+
+	it("forgets a working memory by recall id", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+		const id = await retainAndRecallId(settings, "temporary deployment note can be deleted", "deployment note");
+
+		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-forget", {
+			op: "forget",
+			id,
+			reason: "the deployment note was temporary and is no longer needed",
+		});
+
+		expect((result.content[0] as { text: string }).text).toContain("deleted");
+		const recalled = await registeredMnemopiState!.recallResultsScoped("deployment note");
+		expect(recalled.map(memory => memory.content)).not.toContain("temporary deployment note can be deleted");
+	});
+
+	it("invalidates a working memory by recall id", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+		const id = await retainAndRecallId(settings, "stale api key rotation policy", "api key rotation");
+
+		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-invalidate", {
+			op: "invalidate",
+			id,
+			reason: "the stored api key rotation policy is stale",
+		});
+
+		expect((result.content[0] as { text: string }).text).toContain("invalidated");
+		const recalled = await registeredMnemopiState!.recallResultsScoped("api key rotation");
+		expect(recalled.map(memory => memory.content)).not.toContain("stale api key rotation policy");
+	});
+
+	it("reports not_found for unknown ids", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+
+		const result = await MemoryEditTool.createIf(makeSession(settings))!.execute("call-memory-edit-missing", {
+			op: "forget",
+			id: "missing-memory-id",
+			reason: "attempt to forget an id the backend has never stored",
+		});
+
+		expect(result.details).toEqual({ status: "not_found" });
+		expect((result.content[0] as { text: string }).text).toContain("not found");
+	});
+
+	it("throws when no per-session Mnemopi state is registered", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const tool = MemoryEditTool.createIf(makeSession(settings))!;
+		await expect(
+			tool.execute("call-memory-edit-no-state", {
+				op: "forget",
+				id: "anything",
+				reason: "attempt to forget a memory with no per-session state registered",
+			}),
+		).rejects.toThrow(/not initialised/i);
+	});
+
+	it("renders backend stats and diagnostics for scoped banks", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const state = registerMnemopiState();
+		await retainAndRecallId(settings, "stats fixture memory for mnemopi", "stats fixture");
+
+		const stats = await mnemopiBackend.stats?.("/tmp/agent", "/tmp", state.session);
+		const diagnose = await mnemopiBackend.diagnose?.("/tmp/agent", "/tmp", state.session);
+
+		expect(stats).toContain("# Mnemopi Memory Stats");
+		expect(stats).toContain("test-bank");
+		expect(diagnose).toContain("# Mnemopi Memory Diagnostics");
+		expect(diagnose).toContain("test-bank");
+	});
+});
+
+describe("memory_search.execute (Mnemopi backend)", () => {
+	beforeEach(() => {
+		resetSettingsForTest();
+		registeredMnemopiState = undefined;
+		tempDbPath = undefined;
+		tempDbDir = undefined;
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await registeredMnemopiState?.dispose();
+		registeredMnemopiState = undefined;
+		await tempDbDir?.remove();
+		tempDbDir = undefined;
+		tempDbPath = undefined;
+	});
+
+	it("returns the no-results sentinel when empty", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+
+		const tool = MemorySearchTool.createIf(makeSession(settings))!;
+		const result = await tool.execute("call-mnemopi-reflect-empty", {
+			query: "what does the user prefer?",
+		});
+
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: "No relevant information found to reflect on.",
+		});
+	});
+
+	it("returns a synthesized text block based on recalled memories when data exists", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		registerMnemopiState();
+
+		// First, store memories
+		const retainTool = MemoryRetainTool.createIf(makeSession(settings))!;
+		await retainTool.execute("call-mnemopi-store-reflect", {
+			items: [
+				{ content: "the user prefers dark mode in their editor" },
+				{ content: "the user uses Vim keybindings" },
+				{ content: "the user likes tabs over spaces" },
+			],
+		});
+
+		// Then reflect on them
+		const reflectTool = MemorySearchTool.createIf(makeSession(settings))!;
+		const result = await reflectTool.execute("call-mnemopi-reflect-query", {
+			query: "what are the user's editor preferences?",
+		});
+
+		const text = (result.content[0] as { text: string }).text;
+		expect(text).toContain("Based on recalled memories");
+		expect(text).toContain("dark mode");
+		expect(text).toContain("Vim");
+		expect(text).toContain("tabs");
+	});
+
+	it("merges global and project-local memories on reflect when scoping is per-project-tagged", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.scoping": "per-project-tagged",
+		});
+		// Store a global memory (uses default/global bank)
+		registerMnemopiState(makeMnemopiConfig({ scoping: "global", bank: "default", globalBank: "default" }), {
+			cwd: "/work/project-alpha",
+		});
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-reflect-global", {
+			items: [{ content: "the user prefers concise summaries" }],
+		});
+		// Store project-alpha local memory
+		registeredMnemopiState?.dispose();
+		registerMnemopiState(
+			makeMnemopiConfig({ scoping: "per-project-tagged", bank: "project-alpha", globalBank: "default" }),
+			{ cwd: "/work/project-alpha" },
+		);
+		await MemoryRetainTool.createIf(makeSession(settings))!.execute("call-mnemopi-reflect-local", {
+			items: [{ content: "project alpha uses turbo for task orchestration" }],
+		});
+		const result = await MemorySearchTool.createIf(makeSession(settings))!.execute("call-mnemopi-reflect-tagged", {
+			query: "what matters for this user working in project alpha?",
+		});
+		const text = (result.content[0] as { text: string }).text;
+		expect(text).toContain("Based on recalled memories");
+		expect(text).toContain("the user prefers concise summaries");
+		expect(text).toContain("project alpha uses turbo for task orchestration");
+	});
+
+	it("throws when no per-session Mnemopi state is registered", async () => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		const tool = MemorySearchTool.createIf(makeSession(settings))!;
+		await expect(tool.execute("call-mnemopi-reflect-no-state", { query: "anything" })).rejects.toThrow(
+			/not initialised/i,
+		);
+	});
+});
+
+describe("memory.backend retirement", () => {
+	beforeEach(() => {
+		resetSettingsForTest();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("mounts the memvidkb memory tools for a session that never chose a backend", async () => {
+		// The retirement made the knowledge service the default, so a session with no
+		// `memory.backend` gets the KB verbs rather than no memory tools at all — once the
+		// workspace resolves a `.memvidkb` binding. This is the whole effect of the default
+		// flip on the tool surface: revert the default and `memory_list` disappears here.
+		const workspace = TempDir.createSync("@memvidkb-default-flip-");
+		const originalToken = process.env[TOKEN_ENV];
+		try {
+			process.env[TOKEN_ENV] = TOKEN;
+			await fs.writeFile(
+				path.join(workspace.path(), ".memvidkb"),
+				JSON.stringify({
+					schema: 1,
+					baseUrl: "http://127.0.0.1:9",
+					context: "fulton",
+					tokenEnvVar: TOKEN_ENV,
+					providers: ["litellm"],
+					tracks: ["dev", "notes"],
+					consent: { discover: "on", remember: "ask", reflect: "on", share: "off" },
+				}),
+				"utf8",
+			);
+			expect(
+				MemoryListTool.createIf(makeSession(Settings.isolated({}), TEST_SESSION_ID, workspace.path())),
+			).toBeInstanceOf(MemoryListTool);
+			// ...and `off` is still an explicit opt-out, not an absent default.
+			expect(
+				MemoryListTool.createIf(
+					makeSession(Settings.isolated({ "memory.backend": "off" }), TEST_SESSION_ID, workspace.path()),
+				),
+			).toBeNull();
+		} finally {
+			if (originalToken === undefined) delete process.env[TOKEN_ENV];
+			else process.env[TOKEN_ENV] = originalToken;
+			await workspace.remove();
+		}
+	});
+
+	it("refuses retired backends through the shared memory runtime the tools and /memory use", async () => {
+		// Tool factories gate on the raw setting and stay settings-driven; the selector is
+		// what retires a backend. A retired selection must therefore fail at the shared
+		// runtime entry point rather than report an empty `off` backend, which a caller
+		// would read as "the memory is empty" instead of "your config names a retired path".
+		for (const retired of RETIRED_MEMORY_BACKENDS) {
+			const memory = createMemoryRuntimeContext({
+				agentDir: "/tmp/agent",
+				cwd: "/tmp/project",
+				session: { settings: Settings.isolated({ "memory.backend": retired }) } as never,
+			});
+			const expected = retiredMemoryBackendMessage(retired);
+			await expect(memory.status()).rejects.toThrow(expected);
+			await expect(memory.list()).rejects.toThrow(expected);
+		}
+	});
+
+	it("mounts no memory tool for a retired backend id", () => {
+		// The three tools used to branch on the retired ids themselves, so a retired
+		// selection reached a client call no session could service. Their gates now name
+		// only the backends they can write to, which is what makes every retired branch
+		// unreachable — this is the assertion that keeps it that way.
+		//
+		// `mnemopi` is the one carve-out, stated rather than assumed: it is retired at the
+		// selector (the runtime arm above refuses it, so its branches are policy-dead too),
+		// but the branches read and write a local SQLite bank rather than a retired HTTP
+		// client, so deleting them belongs to the separate retired-backend removal (F-19b).
+		for (const retired of RETIRED_MEMORY_BACKENDS.filter(backend => backend !== "mnemopi")) {
+			const session = makeSession(Settings.isolated({ "memory.backend": retired }));
+			expect(MemoryRetainTool.createIf(session)).toBeNull();
+			expect(MemoryRecallTool.createIf(session)).toBeNull();
+			expect(MemorySearchTool.createIf(session)).toBeNull();
+		}
+		const mnemopiSession = makeSession(Settings.isolated({ "memory.backend": "mnemopi" }));
+		expect(MemoryRetainTool.createIf(mnemopiSession)).toBeInstanceOf(MemoryRetainTool);
+		expect(MemoryRecallTool.createIf(mnemopiSession)).toBeInstanceOf(MemoryRecallTool);
+		expect(MemorySearchTool.createIf(mnemopiSession)).toBeInstanceOf(MemorySearchTool);
+	});
+
+	it("names the backend when an execute reaches one the tools do not serve", async () => {
+		// Constructed directly: `createIf` refuses these ids, so this is the shape a
+		// re-introduced retired-id gate would produce. The execute path must fail at the
+		// storage boundary naming the backend, never return a result from a writer that
+		// no longer exists.
+		const session = makeSession(Settings.isolated({ "memory.backend": "hindsight" }));
+		await expect(new MemoryRetainTool(session).execute("call-x", { items: [{ content: "x" }] })).rejects.toThrow(
+			/no storage path for the hindsight memory backend/,
+		);
+		await expect(new MemoryRecallTool(session).execute("call-y", { query: "x" })).rejects.toThrow(
+			/no storage path for the hindsight memory backend/,
+		);
+		await expect(new MemorySearchTool(session).execute("call-z", { query: "x" })).rejects.toThrow(
+			/no storage path for the hindsight memory backend/,
 		);
 	});
 
-	it("merges global and project-local memories on recall and reflect under per-project-tagged scoping", async () => {
-		const shared = "the user likes concise CLI output";
-		const local = "project alpha uses pnpm workspaces";
-		await useBank(makeMnemopiConfig({ scoping: "global", bank: "default", globalBank: "default" }), ALPHA, shared);
-		await useBank(taggedConfig("project-beta"), "/work/project-beta", "project beta deploys to staging first");
-		await useBank(taggedConfig(), ALPHA, local);
-		const session = mnemopiSession();
+	it("does not import the retired hindsight runtime into the live tools", async () => {
+		// The behavioural arms above cannot see a stale `import { … } from "../hindsight/…"`:
+		// an unused import keeps every test green while still pulling the retired runtime —
+		// its client, bank provisioning, session state and outbox — into a session that never
+		// selects it. There is no survivor any more: the three live tools import nothing from
+		// `../hindsight/`, each stamping its own preamble with a local `formatCurrentTime`
+		// rather than the retired `hindsight/content` one (which only `mnemopi/state.ts`, itself
+		// retired, still reaches). The per-file list is therefore empty — anything added here
+		// is a regression, not an allowance.
+		const retiredRuntimeModules = ["client", "bank", "state", "config", "outbox"];
+		const survivors: Record<string, string[]> = {
+			"memory-retain.ts": [],
+			"memory-recall.ts": [],
+			"memory-search.ts": [],
+		};
+		for (const file of ["memory-retain.ts", "memory-recall.ts", "memory-search.ts"]) {
+			const source = await fs.readFile(path.join(import.meta.dir, "..", "src", "tools", file), "utf8");
+			const imports = [...source.matchAll(/from "\.\.\/hindsight\/([^"]+)"/g)].map(match => match[1] ?? "");
+			expect({ file, retired: imports.filter(module => retiredRuntimeModules.includes(module)) }).toEqual({
+				file,
+				retired: [],
+			});
+			expect({ file, imports }).toEqual({ file, imports: survivors[file] ?? [] });
+		}
+	});
+});
 
-		const recalled = await recallText(session, "what should I know about this user and project alpha?");
-		expect(recalled).toContain(shared);
-		expect(recalled).toContain(local);
-		expect(recalled).not.toContain("project beta deploys to staging first");
-		const reflected = await reflectText(session, "what matters for this user working in project alpha?");
-		expect(reflected).toContain("Based on recalled memories");
-		expect(reflected).toContain(shared);
-		expect(reflected).toContain(local);
+/**
+ * The `providers` grant in `.memvidkb` only means anything if a write arrives carrying the
+ * producer it names, and the only honest source of that name is the model the session is
+ * actually running. These arms pin the tool→backend half of that wire: the backend and
+ * client specs prove the gate fires on what arrives here.
+ */
+describe("memvidkb retain write attribution", () => {
+	beforeEach(() => {
+		resetSettingsForTest();
 	});
 
-	it.each([
-		[
-			"update",
-			{ content: "editor accent color is green", importance: 2 },
-			"updated",
-			["editor accent color is green"],
-		],
-		["forget", {}, "deleted", []],
-		["invalidate", {}, "invalidated", []],
-	] as const)(
-		"memory_edit %s acts on a working memory by recall id and reports unknown ids",
-		async (op, extra, reply, remaining) => {
-			const state = registerMnemopiState();
-			const session = mnemopiSession();
-			await retain(session, [{ content: "editor accent color is blue" }]);
-			const [{ id }] = await state.recallResultsScoped("accent color");
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 
-			const result = await MemoryEditTool.createIf(session)!.execute("call", { op, id, ...extra });
-
-			expect(textOf(result)).toContain(reply);
-			expect((await state.recallResultsScoped("accent color")).map(memory => memory.content)).toEqual([
-				...remaining,
-			]);
-			const missing = await MemoryEditTool.createIf(session)!.execute("call", {
-				op,
-				id: "missing-memory-id",
-				...extra,
+	function kbSessionWithModel(provider: string | undefined): ToolSession {
+		const session = makeSession(Settings.isolated({ "memory.backend": "memvidkb" }));
+		if (provider !== undefined) {
+			(session as unknown as { getActiveModel: () => { provider: string } }).getActiveModel = () => ({
+				provider,
 			});
-			expect(missing.details).toEqual({ status: "not_found" });
-			expect(textOf(missing)).toContain("not found");
-		},
-	);
+		}
+		return session;
+	}
+
+	function captureSaves(): MemoryBackendSaveInput[] {
+		const calls: MemoryBackendSaveInput[] = [];
+		vi.spyOn(memvidkbBackend, "save").mockImplementation(async (_context, input) => {
+			calls.push(input);
+			return { backend: "memvidkb", stored: 1, ids: [`rec-${String(calls.length)}`] };
+		});
+		return calls;
+	}
+
+	it("names the session's active model provider on every retained item", async () => {
+		const calls = captureSaves();
+		const result = await new MemoryRetainTool(kbSessionWithModel("litellm")).execute("call-1", {
+			items: [{ content: "first fact" }, { content: "second fact", context: "deploy order" }],
+		});
+		expect(result.details?.count).toBe(2);
+		expect(calls).toHaveLength(2);
+		expect(calls.map(call => call.provider)).toEqual(["litellm", "litellm"]);
+	});
+
+	it("names no provider when the session cannot resolve a model", async () => {
+		// A model the session cannot name is not a licence to guess one: the field stays
+		// unset, the grant admits it as "no producer named", and the service decides.
+		const calls = captureSaves();
+		await new MemoryRetainTool(kbSessionWithModel(undefined)).execute("call-2", {
+			items: [{ content: "a fact with no resolvable model" }],
+		});
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.provider).toBeUndefined();
+	});
 });

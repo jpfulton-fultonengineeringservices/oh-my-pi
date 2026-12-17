@@ -669,9 +669,11 @@ const ARG_SCHEMAS: Record<string, ArgSchema> = {
 	context_notes: argSchema("text"),
 	new_context: argSchema("text"),
 	memory_edit: argSchema("op id content importance# replacement_id"),
+	memory_list: argSchema("limit# offset#"),
 	retain: argSchema("items content context scope"),
 	recall: argSchema("query"),
 	reflect: argSchema("query context"),
+	memory_search: argSchema("query context"),
 };
 
 /** Tool-call argument keys holding search text: always a placeholder, never path-mapped. */

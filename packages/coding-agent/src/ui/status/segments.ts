@@ -526,6 +526,31 @@ export function spendTotals(facts: SegInput["facts"]): { paid: number; subscript
 
 function costSeg(input: SegInput): SegView | null {
 	const { facts, symbols } = input;
+	// The session tree snapshot is the single authority while no subagent is focused.
+	if (facts.treeMainCost !== undefined && !facts.focusedAgentId) {
+		const text = billingSummary(
+			{
+				cost: facts.treeMainCost,
+				subagentCost: facts.treeChildrenCost ?? 0,
+				usingSubscription: facts.usingSubscription,
+				premiumRequests: facts.usage.premiumRequests,
+				digits: 2,
+				pricingPeriod: facts.pricingPeriod,
+				advisor: facts.treeAdvisorCost
+					? { cost: facts.treeAdvisorCost, usingSubscription: facts.advisorCost?.usingSubscription ?? false }
+					: undefined,
+			},
+			symbols,
+		);
+		// The tree snapshot is the authority: no billing summary means nothing to bill.
+		return text
+			? view(
+					input,
+					[span(facts.treeComplete === false ? `≥ ${text}` : text, "statusLineCost")],
+					[{ t: facts.treeComplete === false ? `≥ ${text}` : text, s: "statusLineCost" }],
+				)
+			: null;
+	}
 	const { own, subagents, aiu } = spend(facts);
 	const text = billingSummary(
 		{
