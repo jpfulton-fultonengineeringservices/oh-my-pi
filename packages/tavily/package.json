@@ -48,7 +48,7 @@
 		"fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts'"
 	},
 	"dependencies": {
-		"@tavily/core": "catalog:"
+		"@tavily/core": "^1.1.0"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:"
