@@ -20,8 +20,10 @@ import { legacyProviderAllowed } from "./agent-plugin-format";
 import {
 	discoverRuleFromMarkdown,
 	type ClaudePluginRoot,
+	containsUnresolvedSecretPlaceholder,
 	createSourceMeta,
 	expandEnvVarsDeep,
+	loadPluginSettingSecretsForRoot,
 	listClaudePluginRoots,
 	loadFilesFromDir,
 	scanSkillsFromDir,
@@ -550,6 +552,7 @@ async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedM
 async function resolveMarketplaceEnv(
 	env: Record<string, string>,
 	rootPath: string,
+	secretEnv?: Record<string, string>,
 ): Promise<{ env: Record<string, string>; literalKeys: string[] }> {
 	// Null prototype: a `__proto__` env key must become an own property, not
 	// mutate the prototype chain (it would silently vanish before spawn).
@@ -559,10 +562,12 @@ async function resolveMarketplaceEnv(
 		// Feed the reserved plugin-root names through extraEnv: expansion then
 		// cannot consume an ambient CLAUDE_PLUGIN_ROOT/OMP_PLUGIN_ROOT, and
 		// the registered root inserted as the value is never re-scanned
-		// for `${...}`.
+		// for `${...}`. Plugin-setting secrets ride the same channel so
+		// `${OMP_SECRET_…}` placeholders resolve here, not at connect time.
 		const final = expandEnvVarsDeep(rawValue, {
 			CLAUDE_PLUGIN_ROOT: rootPath,
 			OMP_PLUGIN_ROOT: rootPath,
+			...secretEnv,
 		}) as string;
 		if (final !== rawValue) literalKeys.push(key);
 		resolved[key] = final;
@@ -580,6 +585,9 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 	for (const root of roots) {
 		const resolved = await resolvePluginMCPConfig(root);
 		warnings.push(...resolved.warnings);
+		// No cross-server or cross-field caching here: each server resolves its
+		// own settings map once, over its whole config. A shared cache would let
+		// a placeholder-free server's empty map starve the servers that need it.
 
 		let servers: Record<string, unknown> | null;
 		if (resolved.inlineServers) {
@@ -670,7 +678,28 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				);
 				timeout = undefined;
 			}
-			const resolvedEnv = raw.env !== undefined ? await resolveMarketplaceEnv(raw.env, root.path) : undefined;
+			const serverSecretEnv = await loadPluginSettingSecretsForRoot(ctx, serverCfg);
+			const expandedUrl = raw.url !== undefined ? expandEnvVarsDeep(raw.url, serverSecretEnv) : undefined;
+			const expandedHeaders =
+				raw.headers !== undefined ? expandEnvVarsDeep(raw.headers, serverSecretEnv) : undefined;
+			const resolvedEnv =
+				raw.env !== undefined ? await resolveMarketplaceEnv(raw.env, root.path, serverSecretEnv) : undefined;
+			// Skip-guard: a server still carrying an unresolved `${OMP_SECRET_…}`
+			// literal would connect with the placeholder text as its credential
+			// (or fail opaquely). Drop it through the existing warning path
+			// instead. The check is deliberately narrow — only OMP_SECRET_ names;
+			// other `${VAR:-default}` machine defaults (GHIDRA_INSTALL_DIR,
+			// JAVA_HOME) keep their today's literal-degradation semantics.
+			if (
+				containsUnresolvedSecretPlaceholder(expandedUrl) ||
+				containsUnresolvedSecretPlaceholder(expandedHeaders) ||
+				(resolvedEnv !== undefined && containsUnresolvedSecretPlaceholder(resolvedEnv.env))
+			) {
+				const warning = `[claude-plugins] Skipping MCP server "${serverName}" in ${sourcePath}: unresolved OMP_SECRET_ placeholder — set the plugin setting via \`omp plugin config set\``;
+				warnings.push(warning);
+				logger.warn(warning);
+				continue;
+			}
 			const server: MCPServer = {
 				name: namespacedName,
 				...(raw.enabled !== undefined && { enabled: raw.enabled }),
@@ -686,8 +715,8 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 						envLiteralKeys: resolvedEnv.literalKeys,
 					}),
 				...(rooted.cwd !== undefined && { cwd: rooted.cwd }),
-				...(raw.url !== undefined && { url: expandEnvVarsDeep(raw.url) }),
-				...(raw.headers !== undefined && { headers: expandEnvVarsDeep(raw.headers) }),
+				...(expandedUrl !== undefined && { url: expandedUrl }),
+				...(expandedHeaders !== undefined && { headers: expandedHeaders }),
 				...(raw.auth !== undefined && { auth: raw.auth }),
 				...(raw.oauth !== undefined && { oauth: raw.oauth }),
 				...(raw.type !== undefined && { transport: raw.type as MCPServer["transport"] }),

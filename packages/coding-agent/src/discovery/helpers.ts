@@ -9,6 +9,7 @@ import {
 	getPluginsDir,
 	getProjectDir,
 	isEnoent,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -653,6 +654,136 @@ export function expandEnvVarsDeep<T>(obj: T, extraEnv?: Record<string, string>):
 		return result as T;
 	}
 	return obj;
+}
+
+/**
+ * Plugin-settings secret support for MCP server configs served by the
+ * marketplace and extension-package providers.
+ *
+ * A plugin may reference a stored secret in its `.mcp.json` with a
+ * `${OMP_SECRET_<SETTING_KEY>}` placeholder (setting keys match
+ * case-insensitively; the placeholder name is the upper-cased setting key).
+ * {@link loadPluginSettingSecretsForRoot} resolves the owning plugin's stored
+ * settings — the same store `omp plugin config set` writes — into the extra-env
+ * map consumed by {@link expandEnvVarsDeep}. Values not named by a placeholder
+ * never enter the map, so ambient `${VAR}` semantics are untouched.
+ */
+
+/** Placeholder prefix plugins use to pull a secret from plugin settings. */
+export const OMP_SECRET_PLACEHOLDER_PREFIX = "${OMP_SECRET_";
+
+/** Collect the `OMP_SECRET_*` names referenced by any string inside `value`. */
+function collectSecretNames(value: unknown, names: Set<string>) {
+	if (typeof value === "string") {
+		for (const match of value.matchAll(/\$\{([^}:]+)(?::-[^}]*)?\}/g)) {
+			const varName = match[1];
+			if (varName !== undefined && varName.startsWith("OMP_SECRET_")) names.add(varName);
+		}
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) collectSecretNames(item, names);
+		return;
+	}
+	if (value !== null && typeof value === "object") {
+		for (const nested of Object.values(value)) collectSecretNames(nested, names);
+	}
+}
+
+/** Pick the scalar values of one settings record; objects/arrays/null are skipped. */
+function scalarSettings(record: unknown) {
+	const out: Record<string, string> = {};
+	if (!isRecord(record)) return out;
+	for (const [key, value] of Object.entries(record)) {
+		if (typeof value === "string") out[key] = value;
+		else if (typeof value === "number" && Number.isFinite(value)) out[key] = String(value);
+		else if (typeof value === "boolean") out[key] = String(value);
+	}
+	return out;
+}
+
+/** Flatten a runtime-config `settings` map (per-plugin records) into scalar key/values. */
+function flattenSettingsRecords(settingsField: unknown) {
+	const flat: Record<string, string> = {};
+	if (!isRecord(settingsField)) return flat;
+	for (const [, settings] of Object.entries(settingsField)) Object.assign(flat, scalarSettings(settings));
+	return flat;
+}
+
+/** Parse a JSON file read through the cached fs facade; null when unreadable or malformed. */
+async function readJsonFile(filePath: string) {
+	const content = await readFile(filePath);
+	if (content === null) return null;
+	const parsed = tryParseJson<unknown>(content);
+	return isRecord(parsed) ? parsed : null;
+}
+
+/**
+ * Build the `${OMP_SECRET_*}` extra-env map for one plugin root's MCP config.
+ * Lanes merge in precedence order — user lockfile (`omp plugin config set`
+ * store), then the active project's `.omp` lockfile, then its
+ * `plugin-overrides.json` — so a project lane shadows a user lane for the same
+ * setting key. Only the names actually referenced by the config reach the
+ * result, keeping unrelated plugin secrets out of the environment surface.
+ * Fail-soft: any read error degrades to the empty map.
+ */
+export async function loadPluginSettingSecretsForRoot(ctx: LoadContext, config: unknown) {
+	const extraEnv: Record<string, string> = {};
+	const needed = new Set<string>();
+	collectSecretNames(config, needed);
+	if (needed.size === 0) return extraEnv;
+	try {
+		const flat = new Map<string, string>();
+		const applyFlat = (record: Record<string, string>) => {
+			for (const [key, value] of Object.entries(record)) flat.set(key.toLowerCase(), value);
+		};
+		// Lane precedence mirrors `getPluginSettings`: the user lockfile store
+		// (`omp plugin config set`) first, then the active project's `.omp`
+		// lockfile and `plugin-overrides.json`, which shadow same-key settings.
+		// Resolve through getPluginsDir, whose `home` argument short-circuits
+		// the process resolver for isolated homes (tests pass a temp HOME); the
+		// no-arg form would always read the production home's lockfile.
+		const userLock = await readJsonFile(path.join(getPluginsDir(ctx.home), "omp-plugins.lock.json"));
+		applyFlat(flattenSettingsRecords(userLock?.settings));
+		const registryPath = await resolveActiveProjectRegistryPath(ctx.cwd);
+		if (registryPath !== null) {
+			const projectConfigDir = path.dirname(path.dirname(registryPath));
+			const projectLock = await readJsonFile(path.join(projectConfigDir, "omp-plugins.lock.json"));
+			applyFlat(flattenSettingsRecords(projectLock?.settings));
+			const overrides = await readJsonFile(path.join(projectConfigDir, "plugin-overrides.json"));
+			applyFlat(flattenSettingsRecords(overrides?.settings));
+		}
+		// Only the names the config actually references enter the map, keyed by
+		// the exact placeholder text, so expansion resolves them verbatim and
+		// unrelated plugin secrets never reach the environment surface. Setting
+		// keys match case-insensitively against the upper-cased placeholder.
+		for (const name of needed) {
+			// `name` is the regex capture, i.e. bare `OMP_SECRET_<KEY>` without
+			// the `${` the placeholder prefix constant carries.
+			const settingKey = name.slice("OMP_SECRET_".length).toLowerCase();
+			const resolved = flat.get(settingKey);
+			if (resolved !== undefined) extraEnv[name] = resolved;
+		}
+		return extraEnv;
+	} catch (err) {
+		logger.debug("loadPluginSettingSecretsForRoot failed", { error: String(err) });
+		return extraEnv;
+	}
+}
+
+/**
+ * Whether any string leaf still holds an unresolved `${OMP_SECRET_…}`
+ * placeholder after normal expansion — the skip-guard signal for servers whose
+ * secret could not be resolved. Deliberately narrow: `${VAR:-default}` literals
+ * (e.g. GHIDRA/JAVA_HOME machine defaults) are NOT flagged.
+ */
+export function containsUnresolvedSecretPlaceholder(value: unknown): boolean {
+	if (typeof value === "string") return value.includes(OMP_SECRET_PLACEHOLDER_PREFIX);
+	if (Array.isArray(value)) return value.some(v => containsUnresolvedSecretPlaceholder(v));
+	if (value !== null && typeof value === "object") {
+		return Object.values(value).some(v => containsUnresolvedSecretPlaceholder(v));
+	}
+	return false;
 }
 
 /**
