@@ -346,6 +346,7 @@ fn smoke_scripted_model() {
 					.filter_map(|block| match block {
 						UserContent::Text(block) => block.text.clone(),
 						UserContent::Image(_) => None,
+						UserContent::Audio(_) => None,
 					})
 					.collect(),
 				None => String::new(),
