@@ -12,12 +12,12 @@
  * Implementations: `daemon/modules/agents.ts` (room), `irc/mesh.ts` (instance).
  */
 import type { AgentStatus } from "../registry/agent-hub-types";
-import type { IrcDeliveryReceipt } from "./irc-types";
+import type { IrcDeliveryReceipt, MeshPriority } from "./irc-types";
 
 /** Daemon module kind and `caps` key. */
 export const AGENT_MESH_KIND = "agents";
 /** Bumped on incompatible changes to the messages below. */
-export const AGENT_MESH_VERSION = 3;
+export const AGENT_MESH_VERSION = 4;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
 
@@ -47,6 +47,12 @@ export interface MeshState {
 	agents: MeshSubagent[];
 	/** Title of the root session; peers show it in place of the pid. */
 	title?: string;
+	/**
+	 * Friendly instance name advertised in the roster: auto-derived from the
+	 * project and title, overridable per instance (mesh API `setName`).
+	 * Optional: older builds omit it.
+	 */
+	name?: string;
 }
 
 /** One instance in the room, as the roster shows it. */
@@ -57,14 +63,32 @@ export interface MeshPeer extends MeshState {
 /** Instance → room. */
 export type MeshUp =
 	| { t: "state"; state: MeshState }
-	| { t: "send"; id: string; toPid: number; to: string; from: string; body: string; progress?: boolean }
+	| {
+			t: "send";
+			id: string;
+			toPid: number;
+			to: string;
+			from: string;
+			body: string;
+			progress?: boolean;
+			priority?: MeshPriority;
+	  }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Room → instance. */
 export type MeshDown =
 	| { t: "roster"; peers: MeshPeer[] }
 	| { t: "peer"; peer: MeshPeer }
-	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
+	| {
+			t: "deliver";
+			id: string;
+			fromPid: number;
+			from: string;
+			to: string;
+			body: string;
+			progress?: boolean;
+			priority?: MeshPriority;
+	  }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */

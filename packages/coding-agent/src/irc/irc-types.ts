@@ -3,6 +3,15 @@
 /** Maximum live peer rows embedded in child prompts. */
 export const DEFAULT_PEER_ROSTER_LIMIT = 32;
 
+/**
+ * Delivery urgency of a peer message. Omitted means `"normal"`. `"low"` is
+ * buffered by the recipient's bus for its next `wait`/inbox drain and never
+ * wakes the recipient; `"urgent"` bypasses the per-peer wake budget and
+ * interrupts even where broadcasts normally stay quiet; `"normal"` wakes
+ * within the per-peer wake budget.
+ */
+export type MeshPriority = "urgent" | "normal" | "low";
+
 /** Serializable peer message retained in coordination result snapshots. */
 export interface IrcMessage {
 	id: string;
@@ -35,12 +44,14 @@ export interface IrcMessage {
 	 * so the recipient's `wait` keeps waiting for the actual reply.
 	 */
 	progress?: boolean;
+	/** Delivery urgency; omitted means `"normal"` (see {@link MeshPriority}). */
+	priority?: MeshPriority;
 }
 
 /** Delivery outcome for one peer recipient. */
 export interface IrcDeliveryReceipt {
 	to: string;
-	outcome: "injected" | "woken" | "revived" | "failed";
+	outcome: "injected" | "woken" | "revived" | "queued" | "failed";
 	error?: string;
 }
 

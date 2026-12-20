@@ -224,6 +224,7 @@ import { createExtensionModelQuery } from "../extensibility/extensions/model-api
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
+import type { MeshMessageEvent, MeshPeerEvent } from "../extensibility/shared-events";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
@@ -2782,6 +2783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
+			emitMeshExtensionEvent: event => this.emitMeshExtensionEvent(event),
 		};
 		this.#irc = new IrcBridge(ircHost);
 		const prewalkHost: PrewalkCoordinatorHost = {
@@ -7563,6 +7565,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			true,
 		);
 		return true;
+	}
+
+	/**
+	 * Relays a mesh extension event (message delivery or roster change) to the
+	 * session's extension runner. Fire-and-forget: a mesh event must never
+	 * block IRC delivery, and a failing extension handler must not break the
+	 * mesh.
+	 */
+	emitMeshExtensionEvent(event: MeshMessageEvent | MeshPeerEvent) {
+		const runner = this.#extensionRunner;
+		if (!runner || !runner.hasHandlers(event.type)) return;
+		void runner.emit(event).catch(error => {
+			logger.debug("mesh extension event failed", { error: toError(error).message });
+		});
 	}
 
 	/** Emit extension events based on session events */

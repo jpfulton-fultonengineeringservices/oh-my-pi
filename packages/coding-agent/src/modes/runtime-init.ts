@@ -10,6 +10,8 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
+import { createMeshApi } from "../irc/mesh-api";
+import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -139,6 +141,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			setSessionName: async name => {
 				await session.sessionManager.setSessionName(name, "user");
 			},
+			mesh: createMeshApi(session.getAgentId() ?? MAIN_AGENT_ID),
 		},
 		// ExtensionContextActions
 		{

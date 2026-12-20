@@ -322,7 +322,7 @@ export class IrcBus implements IrcBusApi {
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
-			return mesh.send(peer, message.from, message.body, message.progress);
+			return mesh.send(peer, message.from, message.body, message.progress, message.priority);
 		}
 		if (!ref) {
 			return {
@@ -350,6 +350,13 @@ export class IrcBus implements IrcBusApi {
 			}
 			this.#relayToMainUi(message);
 			return { to: message.to, outcome: "injected" };
+		}
+
+		// Low-priority traffic never wakes a recipient: buffer it for the next
+		// `wait`/inbox drain. The sender-side wake budget skips it too.
+		if (message.priority === "low") {
+			this.#enqueue(message);
+			return { to: message.to, outcome: "queued" };
 		}
 
 		// A `parked` or killed (`aborted`) recipient always needs the lifecycle to

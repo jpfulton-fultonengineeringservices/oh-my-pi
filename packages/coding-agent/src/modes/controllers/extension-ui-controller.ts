@@ -43,6 +43,8 @@ import type {
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
+import { createMeshApi } from "../../irc/mesh-api";
+import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
@@ -413,6 +415,7 @@ export class ExtensionUiController {
 			setSessionName: async name => {
 				await sessionManager.setSessionName(name, "user");
 			},
+			mesh: createMeshApi(session.getAgentId?.() ?? MAIN_AGENT_ID),
 		};
 		const contextActions: ExtensionContextActions = {
 			getModel: () => session.model,

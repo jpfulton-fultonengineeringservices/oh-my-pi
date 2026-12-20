@@ -1,5 +1,6 @@
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import type { MeshMessageEvent, MeshPeerEvent } from "../extensibility/shared-events";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
@@ -18,6 +19,9 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+
+	/** Relays a mesh extension event to the session's extension runner. */
+	emitMeshExtensionEvent(event: MeshMessageEvent | MeshPeerEvent): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -266,7 +270,8 @@ export class IrcBridge {
 		// A progress note, or a broadcast leg from a peer rather than the
 		// recipient's ancestor, asks nothing of the recipient, so a busy one reads
 		// it at its next step boundary without being interrupted.
-		const quiet = msg.progress === true || (msg.broadcast === true && !fromAncestor);
+		// An urgent broadcast is the exception: its sender asked for attention.
+		const quiet = msg.progress === true || (msg.broadcast === true && !fromAncestor && msg.priority !== "urgent");
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
@@ -318,6 +323,7 @@ export class IrcBridge {
 				if (quiet) this.#quietRecords.add(record);
 				this.#interrupts.push(record);
 			}
+			this.#emitMeshMessage(msg, "injected");
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
@@ -329,10 +335,30 @@ export class IrcBridge {
 				record.details,
 				record.attribution ?? "agent",
 			);
+			this.#emitMeshMessage(msg, "injected");
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
+		this.#emitMeshMessage(msg, "woken");
 		return "woken";
+	}
+
+	/** Relays one mesh delivery to the session's extension runner. */
+	#emitMeshMessage(msg: IrcMessage, outcome: "injected" | "woken") {
+		this.#host.emitMeshExtensionEvent({
+			type: "mesh:message",
+			id: msg.id,
+			from: msg.from,
+			...(msg.fromLabel !== undefined ? { fromLabel: msg.fromLabel } : {}),
+			to: msg.to,
+			body: msg.body,
+			...(msg.priority !== undefined ? { priority: msg.priority } : {}),
+			...(msg.replyTo !== undefined ? { replyTo: msg.replyTo } : {}),
+			...(msg.broadcast === true ? { broadcast: true } : {}),
+			...(msg.progress === true ? { progress: true } : {}),
+			...(msg.wakeRelay === true ? { wakeRelay: true } : {}),
+			outcome,
+		});
 	}
 
 	/** Emits an IRC relay observation for rendering without persisting it. */

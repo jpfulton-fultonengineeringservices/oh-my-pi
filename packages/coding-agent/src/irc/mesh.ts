@@ -1,6 +1,7 @@
 import type { Settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { cfgTaskCrossInstance } from "../task/settings";
+import type * as MeshApi from "./mesh-api";
 import type * as MeshLink from "./mesh-link";
 
 let mesh: MeshLink.AgentMesh | undefined;
@@ -18,6 +19,10 @@ export function bindAgentMesh(projectDir: string, settings: Settings, session: A
 				// An initially enabled mesh must be visible before bindAgentMesh returns.
 				const { AgentMesh }: typeof MeshLink = require("./mesh-link");
 				mesh = new AgentMesh(projectDir, session);
+				// A `setName` that arrived before the mesh existed applies now.
+				const { takeMeshNameAlias }: typeof MeshApi = require("./mesh-api");
+				const pendingName = takeMeshNameAlias();
+				if (pendingName !== undefined) mesh.setName(pendingName);
 			}
 		} else {
 			const previous = mesh;

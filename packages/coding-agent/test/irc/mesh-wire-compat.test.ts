@@ -1,0 +1,208 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DaemonClient, DaemonTunnel } from "../../src/daemon/protocol";
+import { IrcBus } from "../../src/irc/bus";
+import { AgentMesh } from "../../src/irc/mesh-link";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import type { AgentSession } from "../../src/session/agent-session";
+
+/** A fake mesh room: captures everything this instance sends and can feed MeshDown messages. */
+interface FakeRoom {
+	mesh: AgentMesh;
+	sent: string[];
+	connectDone: Promise<void>;
+	feed: (message: unknown) => void;
+	feedRaw: (line: string) => void;
+}
+
+function fakeRoom(caps: Record<string, number>, projectDir: string) {
+	const sent: string[] = [];
+	let onData: ((chunk: Uint8Array) => void) | undefined;
+	const encoder = new TextEncoder();
+	const { promise: connectDone, resolve: markConnectDone } = Promise.withResolvers<void>();
+	const tunnel = {
+		send: (data: string | Uint8Array) => {
+			sent.push(typeof data === "string" ? data : new TextDecoder().decode(data));
+			return true;
+		},
+		start: (startOnData: (chunk: Uint8Array) => void, _onClose: (reason: string | null) => void) => {
+			onData = startOnData;
+		},
+		close: () => {},
+	} as unknown as DaemonTunnel;
+	const client = {
+		welcome: { caps },
+		open: async () => ({ lease: "lease-1", unit: { id: "unit-1" } }),
+		release: async () => {},
+		attach: async () => tunnel,
+		onReconnect: () => () => {},
+		close: () => {},
+	} as unknown as DaemonClient;
+	const session = {
+		sessionManager: {
+			getSessionFile: () => null,
+			getSessionId: () => "wire-compat-session",
+			getSessionName: () => undefined,
+			getCwd: () => projectDir,
+			onSessionNameChanged: () => () => {},
+			onLocationChanged: () => () => {},
+		},
+		registerSessionChangeCallback: () => () => {},
+		emitMeshExtensionEvent: () => {},
+	} as unknown as AgentSession;
+	const mesh = new AgentMesh(projectDir, session, async () => {
+		markConnectDone();
+		return client;
+	});
+	return {
+		mesh,
+		sent,
+		connectDone,
+		feed: (message: unknown) => onData?.(encoder.encode(`${JSON.stringify(message)}\n`)),
+		feedRaw: (line: string) => onData?.(encoder.encode(line)),
+	};
+}
+
+async function settle(ms = 25) {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	await promise;
+}
+
+function parsedMessages(room: FakeRoom) {
+	return room.sent.map(raw => JSON.parse(raw) as Record<string, any>);
+}
+
+async function waitForLink(room: FakeRoom) {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (parsedMessages(room).some(message => message.t === "state")) return;
+		await settle(5);
+	}
+	throw new Error("mesh link never published state");
+}
+
+async function waitForReceipts(room: FakeRoom, count: number) {
+	for (let attempt = 0; attempt < 400; attempt++) {
+		if (parsedMessages(room).filter(message => message.t === "receipt").length >= count) return;
+		await settle(5);
+	}
+	throw new Error("expected receipts the fake room never produced");
+}
+
+function liveSession(delivered: Array<Record<string, any>>) {
+	return {
+		isStreaming: false,
+		hasIrcInterrupts: false,
+		deliverIrcMessage: (message: Record<string, any>) => {
+			delivered.push(message);
+		},
+	} as unknown as AgentSession;
+}
+
+describe("agent mesh v3/v4 wire compatibility", () => {
+	let dir: string;
+	const rooms: AgentMesh[] = [];
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		dir = mkdtempSync(join(tmpdir(), "mesh-wire-compat-"));
+	});
+
+	afterEach(() => {
+		for (const mesh of rooms.splice(0)) mesh.stop();
+		rmSync(dir, { recursive: true, force: true });
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+	});
+
+	test("a room advertising agents caps 3 is never joined (v3 peer)", async () => {
+		const room = fakeRoom({ agents: 3 }, dir);
+		rooms.push(room.mesh);
+		await room.connectDone;
+		// The caps gate refuses before open/attach, so nothing is ever emitted.
+		expect(room.sent).toHaveLength(0);
+		const receipt = await room.mesh.send({ pid: 424242 }, "Main", "hello from a v3 peer");
+		expect(receipt.outcome).toBe("failed");
+		expect(receipt.error).toContain("Not connected to the agent mesh.");
+	});
+
+	test("a room advertising agents caps 4 is joined and publishes state", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const state = parsedMessages(room).find(message => message.t === "state");
+		expect(state?.state.project).toBe(room.mesh.project);
+		expect(state?.state.sessionFile).toBeNull();
+	});
+
+	test("send omits priority when unset and carries it when set", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		room.feed({ t: "peer", peer: { pid: 424242, project: room.mesh.project, status: "idle" } });
+		void room.mesh.send({ pid: 424242 }, "Main", "no priority here");
+		void room.mesh.send({ pid: 424242 }, "Main", "urgent body", undefined, "urgent");
+		const sends = parsedMessages(room).filter(message => message.t === "send");
+		expect(sends).toHaveLength(2);
+		expect(sends[0]!.toPid).toBe(424242);
+		expect(sends[0]!.from).toBe("Main");
+		expect(sends[0]!.body).toBe("no priority here");
+		expect("priority" in sends[0]!).toBe(false);
+		expect(sends[1]!.priority).toBe("urgent");
+	});
+
+	test("send to an unknown pid returns a failed receipt instead of vanishing", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const receipt = await room.mesh.send({ pid: 777777 }, "Main", "is anyone there?");
+		expect(receipt.outcome).toBe("failed");
+		expect(receipt.error).toContain("No live omp instance with pid 777777");
+	});
+
+	test("a v3-shaped deliver (no priority key) degrades to a normal wake", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const delivered: Array<Record<string, any>> = [];
+		AgentRegistry.global().register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: liveSession(delivered),
+			status: "running",
+		});
+		room.feed({ t: "deliver", id: "d1", fromPid: 424242, from: "main", to: "Main", body: "legacy peer message" });
+		await waitForReceipts(room, 1);
+		const receipt = parsedMessages(room).find(message => message.t === "receipt");
+		expect(receipt!.receipt.outcome).not.toBe("failed");
+		expect(receipt!.receipt.outcome).not.toBe("queued");
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]!.priority).toBeUndefined();
+		// The normal budget was spent once: the same peer can still send.
+		room.feed({ t: "deliver", id: "d2", fromPid: 424242, from: "main", to: "Main", body: "again" });
+		await waitForReceipts(room, 2);
+		expect(delivered).toHaveLength(2);
+	});
+
+	test("a malformed line never breaks delivery of the messages around it", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const delivered: Array<Record<string, any>> = [];
+		AgentRegistry.global().register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: liveSession(delivered),
+			status: "running",
+		});
+		room.feedRaw("{not json\n");
+		room.feed({ t: "deliver", id: "d1", fromPid: 424242, from: "main", to: "Main", body: "after garbage" });
+		await waitForReceipts(room, 1);
+		expect(delivered).toHaveLength(1);
+	});
+});

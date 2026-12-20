@@ -63,6 +63,8 @@ import { runExtensionCompact } from "../../extensibility/extensions/compact-hand
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
+import { createMeshApi } from "../../irc/mesh-api";
+import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { loadAllMCPConfigs } from "../../mcp/config";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
@@ -3638,6 +3640,7 @@ export class AcpAgent implements Agent {
 				setSessionName: async name => {
 					await record.session.sessionManager.setSessionName(name, "user");
 				},
+				mesh: createMeshApi(record.session.getAgentId() ?? MAIN_AGENT_ID),
 			},
 			{
 				getModel: () => record.session.model,

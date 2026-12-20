@@ -7,7 +7,7 @@
  * without a daemon (or one lacking the `agents` module) the mesh stays empty
  * and every remote send fails with a clear receipt.
  */
-import type { IrcDeliveryReceipt } from "./irc-types";
+import type { IrcDeliveryReceipt, MeshPriority } from "./irc-types";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
@@ -15,6 +15,7 @@ import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/pr
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "./bus";
+import { toPeerInfo } from "./mesh-api";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -30,6 +31,8 @@ import {
 
 /** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
 const WAKE_BUDGET = 20;
+/** Urgent wakes allowed per {@link WAKE_WINDOW_MS} on their own budget: urgent traffic must not exhaust normal wakes. */
+const URGENT_WAKE_BUDGET = 5;
 const WAKE_WINDOW_MS = 10 * 60_000;
 
 /**
@@ -39,14 +42,21 @@ const WAKE_WINDOW_MS = 10 * 60_000;
  * instance took part in, so those peers' budgets start over.
  */
 export class WakeBudget {
+	readonly #budget: number;
+	readonly #windowMs: number;
 	readonly #wakes = new Map<number, number[]>();
 	/** When this instance last messaged each peer. */
 	readonly #sentTo = new Map<number, number>();
 
+	constructor(budget = WAKE_BUDGET, windowMs = WAKE_WINDOW_MS) {
+		this.#budget = budget;
+		this.#windowMs = windowMs;
+	}
+
 	/** Count one message from `pid`; false once its budget for the window is spent. */
 	spend(pid: number, now = Date.now()): boolean {
-		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < WAKE_WINDOW_MS);
-		if (recent.length >= WAKE_BUDGET) {
+		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < this.#windowMs);
+		if (recent.length >= this.#budget) {
 			this.#wakes.set(pid, recent);
 			return false;
 		}
@@ -66,7 +76,7 @@ export class WakeBudget {
 	 */
 	attended(now = Date.now()): void {
 		for (const [pid, at] of this.#sentTo) {
-			if (now - at < WAKE_WINDOW_MS) this.#wakes.delete(pid);
+			if (now - at < this.#windowMs) this.#wakes.delete(pid);
 			else this.#sentTo.delete(pid);
 		}
 	}
@@ -89,14 +99,22 @@ export class AgentMesh {
 	#tunnel: DaemonTunnel | undefined;
 	#lease: string | undefined;
 	#joining: Promise<void> | undefined;
+	/** Daemon-client factory; injectable in tests, defaults to the process daemon connection. */
+	#connectClient: () => Promise<DaemonClient>;
 	#peers = new Map<number, MeshPeer>();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
+	readonly #urgentWakes = new WakeBudget(URGENT_WAKE_BUDGET);
+	/** Instance-name override set through the mesh API (`setName`); replaces the derived name. */
+	#aliasName: string | undefined;
+	/** Name this instance published last, for collision reconciliation. */
+	#publishedName: string | undefined;
 	#publishQueued = false;
 
-	constructor(projectDir: string, session: AgentSession) {
+	constructor(projectDir: string, session: AgentSession, connect?: () => Promise<DaemonClient>) {
 		this.#projectDir = projectDir;
 		this.#session = session;
+		this.#connectClient = connect ?? daemonClient;
 		// A rename, a switch to another session or a `/move` changes what peers see of this instance.
 		this.#unsubscribeSession = [
 			session.sessionManager.onSessionNameChanged(() => this.#schedulePublish()),
@@ -135,7 +153,13 @@ export class AgentMesh {
 	}
 
 	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
-	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
+	send(
+		to: PeerAddress,
+		from: string,
+		body: string,
+		progress?: boolean,
+		priority?: MeshPriority,
+	): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
 		if (!tunnel)
@@ -148,6 +172,7 @@ export class AgentMesh {
 			});
 		}
 		this.#wakes.sent(to.pid);
+		if (priority === "urgent") this.#urgentWakes.sent(to.pid);
 		const id = crypto.randomUUID();
 		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
 		const timer = setTimeout(() => {
@@ -167,6 +192,7 @@ export class AgentMesh {
 			from,
 			body,
 			...(progress ? { progress } : {}),
+			...(priority ? { priority } : {}),
 		});
 		return promise;
 	}
@@ -174,6 +200,16 @@ export class AgentMesh {
 	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
 	noteUserInput(): void {
 		this.#wakes.attended();
+		this.#urgentWakes.attended();
+	}
+
+	/**
+	 * Override the name this instance advertises (mesh API `setName`). `undefined`
+	 * restores the derived `<project>-<title>` name.
+	 */
+	setName(name: string | undefined) {
+		this.#aliasName = name;
+		this.#schedulePublish();
 	}
 
 	/** Leave the room and dispose subscriptions and pending deliveries. */
@@ -188,6 +224,9 @@ export class AgentMesh {
 
 	#clearConnection(): void {
 		this.#tunnel = undefined;
+		for (const peer of this.#peers.values()) {
+			if (peer.pid !== process.pid) this.#emitPeerEvent("down", peer);
+		}
 		this.#peers.clear();
 		const lease = this.#lease;
 		this.#lease = undefined;
@@ -214,7 +253,7 @@ export class AgentMesh {
 		const signal = this.#lifetime.signal;
 		this.#project ??= await canonicalProjectDir(this.#projectDir);
 		if (signal.aborted) return;
-		const client = await daemonClient();
+		const client = await this.#connectClient();
 		if (signal.aborted || client.welcome.caps[AGENT_MESH_KIND] !== AGENT_MESH_VERSION) return;
 		if (!this.#client) {
 			this.#client = client;
@@ -290,6 +329,8 @@ export class AgentMesh {
 				}
 			}
 		}
+		const name = this.#resolveName(this.#aliasName ?? this.#deriveName());
+		this.#publishedName = name;
 		this.#emit({
 			t: "state",
 			state: {
@@ -301,22 +342,79 @@ export class AgentMesh {
 				lastActivity: main?.lastActivity,
 				agents,
 				title: sessionManager.getSessionName(),
+				...(name ? { name } : {}),
 			},
 		});
+	}
+
+	/** Derived instance name: `<project-slug>-<title-slug>`; the title part is omitted without a session title. */
+	#deriveName() {
+		const project = this.#project ?? this.#projectDir;
+		const projectSlug = slugify(project.split("/").filter(Boolean).pop() ?? project);
+		if (!projectSlug) return undefined;
+		const titleSlug = slugify(this.#session.sessionManager.getSessionName() ?? "");
+		return titleSlug ? `${projectSlug}-${titleSlug}` : projectSlug;
+	}
+
+	/**
+	 * Collision-resolve `name` against the roster mirror: the lower pid keeps the
+	 * base name and this instance takes `-2`, `-3`, ... so two instances that
+	 * derive the same name converge without a round trip with the room.
+	 */
+	#resolveName(name: string | undefined) {
+		if (!name) return undefined;
+		let candidate = name;
+		for (let suffix = 2; ; suffix++) {
+			const held = [...this.#peers.values()].some(
+				peer => peer.pid !== process.pid && peer.name === candidate && peer.pid < process.pid,
+			);
+			if (!held) return candidate;
+			candidate = `${name}-${suffix}`;
+		}
+	}
+
+	/**
+	 * Another instance advertises the name this instance published last:
+	 * republish so {@link #resolveName} moves one of the two off the collision.
+	 */
+	#reconcileName() {
+		const ours = this.#publishedName;
+		if (!ours) return;
+		if ([...this.#peers.values()].some(peer => peer.pid !== process.pid && peer.name === ours)) {
+			this.#schedulePublish();
+		}
 	}
 
 	#emit(message: MeshUp): void {
 		this.#tunnel?.send(`${JSON.stringify(message)}\n`);
 	}
 
+	/** Announce a roster change to this session's extensions (`mesh:peer`). */
+	#emitPeerEvent(action: "up" | "down", peer: MeshPeer) {
+		this.#session.emitMeshExtensionEvent({ type: "mesh:peer", action, peer: toPeerInfo(peer) });
+	}
+
 	#onMessage(message: MeshDown): void {
 		switch (message.t) {
-			case "roster":
+			case "roster": {
+				const previous = this.#peers;
 				this.#peers = new Map(message.peers.map(peer => [peer.pid, peer]));
+				for (const peer of previous.values()) {
+					if (peer.pid !== process.pid && !this.#peers.has(peer.pid)) this.#emitPeerEvent("down", peer);
+				}
+				for (const peer of this.#peers.values()) {
+					if (peer.pid !== process.pid && !previous.has(peer.pid)) this.#emitPeerEvent("up", peer);
+				}
+				this.#reconcileName();
 				return;
-			case "peer":
+			}
+			case "peer": {
+				const known = this.#peers.has(message.peer.pid);
 				this.#peers.set(message.peer.pid, message.peer);
+				if (!known && message.peer.pid !== process.pid) this.#emitPeerEvent("up", message.peer);
+				this.#reconcileName();
 				return;
+			}
 			case "receipt": {
 				const pending = this.#pending.get(message.id);
 				if (!pending) return;
@@ -333,12 +431,9 @@ export class AgentMesh {
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
 		let receipt: IrcDeliveryReceipt;
-		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
-			receipt = {
-				to: message.to,
-				outcome: "failed",
-				error: `Refused: instance ${process.pid} accepts at most ${WAKE_BUDGET} messages per ${WAKE_WINDOW_MS / 60_000} minutes from one peer until its user types.`,
-			};
+		const refusal = this.#wakeRefusal(message);
+		if (refusal) {
+			receipt = { to: message.to, outcome: "failed", error: refusal };
 		} else {
 			const sender: PeerAddress = {
 				pid: message.fromPid,
@@ -353,6 +448,7 @@ export class AgentMesh {
 					body: message.body,
 					localOnly: true,
 					...(message.progress ? { progress: true } : {}),
+					...(message.priority ? { priority: message.priority } : {}),
 				});
 			} catch (error) {
 				receipt = { to: message.to, outcome: "failed", error: toError(error).message };
@@ -360,4 +456,29 @@ export class AgentMesh {
 		}
 		this.#emit({ t: "receipt", id: message.id, receipt });
 	}
+
+	/**
+	 * Wake-budget verdict for an incoming remote message: `"low"` is buffered by
+	 * the bus and never spends a wake; `"urgent"` spends the separate urgent
+	 * budget; anything else spends the normal budget. `progress` messages are
+	 * never wakes.
+	 */
+	#wakeRefusal(message: Extract<MeshDown, { t: "deliver" }>) {
+		if (message.progress || message.priority === "low") return undefined;
+		const minutes = WAKE_WINDOW_MS / 60_000;
+		if (message.priority === "urgent") {
+			if (this.#urgentWakes.spend(message.fromPid)) return undefined;
+			return `Refused: instance ${process.pid} accepts at most ${URGENT_WAKE_BUDGET} urgent messages per ${minutes} minutes from one peer until its user types.`;
+		}
+		if (this.#wakes.spend(message.fromPid)) return undefined;
+		return `Refused: instance ${process.pid} accepts at most ${WAKE_BUDGET} messages per ${minutes} minutes from one peer until its user types.`;
+	}
+}
+
+/** Lowercase `[a-z0-9-]` slug of `value`, for derived instance names. */
+function slugify(value: string) {
+	return value
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
 }

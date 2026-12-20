@@ -1046,6 +1046,7 @@ describe("wait", () => {
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: () => {},
+				emitMeshExtensionEvent: () => {},
 			} as unknown as IrcBridgeHost);
 			const registry = AgentRegistry.global();
 			const live = {
