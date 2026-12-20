@@ -71,7 +71,7 @@ export function toPeerInfo(peer: MeshPeer) {
 export function createMeshApi(senderId: string) {
 	return {
 		peers() {
-			return (agentMesh()?.peers() ?? []).map(toPeerInfo);
+			return (agentMesh()?.peers({ allProjects: true }) ?? []).map(toPeerInfo);
 		},
 		async send({ to, body, priority }: { to: string; body: string; priority?: MeshPriority }) {
 			const address = parsePeerAddress(to);
