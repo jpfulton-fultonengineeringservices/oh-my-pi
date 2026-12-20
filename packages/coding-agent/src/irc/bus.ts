@@ -319,7 +319,7 @@ export class IrcBus implements IrcBusApi {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
-		if (mesh && peer && peer.pid !== process.pid) {
+		if (mesh && peer && (peer.host !== undefined || peer.pid !== process.pid)) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
 			return mesh.send(peer, message.from, message.body, message.progress, message.priority);

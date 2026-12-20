@@ -168,6 +168,7 @@ import type {
 	TurnStartEvent,
 } from "../shared-events";
 import type { IrcDeliveryReceipt, MeshPriority } from "../../irc/irc-types";
+import type { MeshCrossHostConfig, MeshCrossHostStatus } from "../../irc/mesh-protocol";
 import type { SessionControlContext } from "../session-handler-types";
 import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
@@ -2908,6 +2909,10 @@ export interface MeshActions {
 	}): Promise<IrcDeliveryReceipt[]>;
 	/** Set this instance's roster name; `undefined` restores the derived name. */
 	setName(name: string | undefined): void;
+	/** Configure (or clear, with `null`) the cross-host NATS relay. */
+	setCrossHost(config: MeshCrossHostConfig | null): void;
+	/** Cross-host relay lifecycle status. */
+	crossHostStatus(): MeshCrossHostStatus;
 }
 
 /** Action implementations for ExtensionAPI methods. */

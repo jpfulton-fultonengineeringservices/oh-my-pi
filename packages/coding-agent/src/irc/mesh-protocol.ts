@@ -1,6 +1,8 @@
 /**
- * Wire protocol of the agent mesh: omp instances on one machine messaging
- * each other's agents through the daemon's `agents` room unit.
+ * Wire protocol of the agent mesh: omp instances messaging each other's
+ * agents through the daemon's `agents` room unit, and — over the optional
+ * NATS relay configured by `MeshCrossHostConfig` — through the same relay
+ * across machines.
  *
  * Each instance attaches one tunnel (LF-delimited JSON) to the daemon's single
  * global room and advertises its project directory; listings default to the
@@ -58,6 +60,8 @@ export interface MeshState {
 /** One instance in the room, as the roster shows it. */
 export interface MeshPeer extends MeshState {
 	pid: number;
+	/** Host of that instance; undefined (or this machine) means local. */
+	host?: string;
 }
 
 /** Instance → room. */
@@ -110,21 +114,53 @@ export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8
 	};
 }
 
-/** A remote mesh address: `<pid>` (its main agent) or `<pid>/<id>`. */
+/**
+ * A remote mesh address: `<pid>` (its main agent), `<pid>/<id>`, or
+ * `host:pid[/id]` for an instance on another host (cross-host relay).
+ */
 export interface PeerAddress {
+	/** Hostname of that instance's host; undefined means the local machine. */
+	host?: string;
 	pid: number;
 	/** Agent id inside that instance; undefined means its main agent. */
 	id?: string;
 }
 
-/** Parse `<pid>` / `<pid>/<id>`; undefined for a local id. */
+/** Parse `<pid>` / `<pid>/<id>` (local) or `host:pid[/id]` (remote); undefined when unparseable. */
 export function parsePeerAddress(address: string): PeerAddress | undefined {
-	const match = /^(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
-	if (!match) return undefined;
-	return { pid: Number(match[1]), ...(match[2] ? { id: match[2] } : {}) };
+	const local = /^(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
+	if (local) return { pid: Number(local[1]), ...(local[2] ? { id: local[2] } : {}) };
+	const remote = /^([A-Za-z0-9._-]+):(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
+	if (!remote) return undefined;
+	return { host: remote[1], pid: Number(remote[2]), ...(remote[3] ? { id: remote[3] } : {}) };
 }
 
 /** Text form of a {@link PeerAddress}, as used for `IrcMessage.from`/`to`. */
 export function formatPeerAddress(address: PeerAddress): string {
-	return address.id ? `${address.pid}/${address.id}` : String(address.pid);
+	const pid = address.id ? `${address.pid}/${address.id}` : String(address.pid);
+	return address.host ? `${address.host}:${pid}` : pid;
+}
+
+/** NATS relay settings that extend the mesh beyond this machine. */
+export interface MeshCrossHostConfig {
+	/** NATS server URLs, e.g. `["nats://nats.internal:4222"]`. */
+	servers: string[];
+	/** NATS token auth (preferred over user/pass when both are set). */
+	token?: string;
+	user?: string;
+	pass?: string;
+}
+
+/** Relay lifecycle of one instance. */
+export type MeshCrossHostState = "off" | "connecting" | "up" | "down";
+
+/** Relay status surfaced by `mesh.crossHostStatus()`. */
+export interface MeshCrossHostStatus {
+	/** Whether a relay was configured at all. */
+	enabled: boolean;
+	state: MeshCrossHostState;
+	/** Remote instances currently known through the relay. */
+	peers: number;
+	/** Last relay or delivery error, when the relay reported one. */
+	lastError?: string;
 }

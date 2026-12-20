@@ -9,6 +9,7 @@
  */
 import type { IrcDeliveryReceipt, MeshPriority } from "./irc-types";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import { hostname } from "node:os";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
@@ -16,17 +17,24 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "./bus";
 import { toPeerInfo } from "./mesh-api";
+import { MeshNatsBridge } from "./mesh-nats";
+import type { NatsClientLike, RemoteDeliveryEnvelope } from "./mesh-nats";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
 	AGENT_MESH_VERSION,
 	formatPeerAddress,
 	lineReader,
-	type MeshDown,
-	type MeshPeer,
-	type MeshSubagent,
-	type MeshUp,
-	type PeerAddress,
+} from "./mesh-protocol";
+import type {
+	MeshCrossHostConfig,
+	MeshCrossHostStatus,
+	MeshDown,
+	MeshPeer,
+	MeshState,
+	MeshSubagent,
+	MeshUp,
+	PeerAddress,
 } from "./mesh-protocol";
 
 /** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
@@ -44,30 +52,30 @@ const WAKE_WINDOW_MS = 10 * 60_000;
 export class WakeBudget {
 	readonly #budget: number;
 	readonly #windowMs: number;
-	readonly #wakes = new Map<number, number[]>();
+	readonly #wakes = new Map<string, number[]>();
 	/** When this instance last messaged each peer. */
-	readonly #sentTo = new Map<number, number>();
+	readonly #sentTo = new Map<string, number>();
 
 	constructor(budget = WAKE_BUDGET, windowMs = WAKE_WINDOW_MS) {
 		this.#budget = budget;
 		this.#windowMs = windowMs;
 	}
 
-	/** Count one message from `pid`; false once its budget for the window is spent. */
-	spend(pid: number, now = Date.now()): boolean {
-		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < this.#windowMs);
+	/** Count one message from peer `peer`; false once its budget for the window is spent. */
+	spend(peer: string, now = Date.now()): boolean {
+		const recent = (this.#wakes.get(peer) ?? []).filter(at => now - at < this.#windowMs);
 		if (recent.length >= this.#budget) {
-			this.#wakes.set(pid, recent);
+			this.#wakes.set(peer, recent);
 			return false;
 		}
 		recent.push(now);
-		this.#wakes.set(pid, recent);
+		this.#wakes.set(peer, recent);
 		return true;
 	}
 
-	/** Record a message from this instance to `pid`. */
-	sent(pid: number, now = Date.now()): void {
-		this.#sentTo.set(pid, now);
+	/** Record a message from this instance to peer `peer`. */
+	sent(peer: string, now = Date.now()): void {
+		this.#sentTo.set(peer, now);
 	}
 
 	/**
@@ -75,11 +83,16 @@ export class WakeBudget {
 	 * within the window. A peer it never answered keeps its count.
 	 */
 	attended(now = Date.now()): void {
-		for (const [pid, at] of this.#sentTo) {
-			if (now - at < this.#windowMs) this.#wakes.delete(pid);
-			else this.#sentTo.delete(pid);
+		for (const [peer, at] of this.#sentTo) {
+			if (now - at < this.#windowMs) this.#wakes.delete(peer);
+			else this.#sentTo.delete(peer);
 		}
 	}
+}
+
+/** Roster key of a remote instance: `<host>:<pid>`. */
+function remotePeerKey(host: string, pid: number) {
+	return `${host}:${pid}`;
 }
 
 const RECEIPT_TIMEOUT_MS = 40_000;
@@ -102,6 +115,10 @@ export class AgentMesh {
 	/** Daemon-client factory; injectable in tests, defaults to the process daemon connection. */
 	#connectClient: () => Promise<DaemonClient>;
 	#peers = new Map<number, MeshPeer>();
+	/** Remote instances known through the cross-host relay, keyed `<host>:<pid>`. */
+	#remotePeers = new Map<string, MeshPeer>();
+	/** Cross-host relay bridge, when one is configured. */
+	#bridge: MeshNatsBridge | undefined;
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
 	readonly #urgentWakes = new WakeBudget(URGENT_WAKE_BUDGET);
@@ -131,9 +148,20 @@ export class AgentMesh {
 
 	/** Live instances in this project, or in every project with `allProjects`; this one excluded. */
 	peers(options?: { allProjects?: boolean }): MeshPeer[] {
-		return [...this.#peers.values()].filter(
+		const local = [...this.#peers.values()].filter(
 			peer => peer.pid !== process.pid && (options?.allProjects || peer.project === this.#project),
 		);
+		const remote = [...this.#remotePeers.values()].filter(
+			peer =>
+				!(peer.host === hostname() && this.#peers.has(peer.pid)) &&
+				(options?.allProjects || peer.project === this.#project),
+		);
+		return [...local, ...remote];
+	}
+
+	/** A live remote instance by host and pid, whatever its project. */
+	remotePeer(host: string, pid: number): MeshPeer | undefined {
+		return this.#remotePeers.get(remotePeerKey(host, pid));
 	}
 
 	/** A live instance by pid, whatever its project. */
@@ -147,7 +175,10 @@ export class AgentMesh {
 	 * no title; messages still address {@link formatPeerAddress}.
 	 */
 	label(address: PeerAddress): string | undefined {
-		const title = this.peer(address.pid)?.title;
+		const host = address.host;
+		const peer =
+			host === undefined || host === hostname() ? this.peer(address.pid) : this.remotePeer(host, address.pid);
+		const title = peer?.title;
 		if (!title) return undefined;
 		return address.id ? `${title}/${address.id}` : title;
 	}
@@ -160,6 +191,9 @@ export class AgentMesh {
 		progress?: boolean,
 		priority?: MeshPriority,
 	): Promise<IrcDeliveryReceipt> {
+		if (to.host !== undefined && to.host !== hostname()) {
+			return this.#sendRemote(to.host, to, from, body, progress, priority);
+		}
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
 		if (!tunnel)
@@ -171,8 +205,8 @@ export class AgentMesh {
 				error: `No live omp instance with pid ${to.pid}.`,
 			});
 		}
-		this.#wakes.sent(to.pid);
-		if (priority === "urgent") this.#urgentWakes.sent(to.pid);
+		this.#wakes.sent(String(to.pid));
+		if (priority === "urgent") this.#urgentWakes.sent(String(to.pid));
 		const id = crypto.randomUUID();
 		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
 		const timer = setTimeout(() => {
@@ -197,6 +231,43 @@ export class AgentMesh {
 		return promise;
 	}
 
+	/** Deliver across hosts through the relay; the receipt travels on the request reply. */
+	#sendRemote(
+		host: string,
+		to: PeerAddress,
+		from: string,
+		body: string,
+		progress: boolean | undefined,
+		priority: MeshPriority | undefined,
+	): Promise<IrcDeliveryReceipt> {
+		const bridge = this.#bridge;
+		const address = formatPeerAddress(to);
+		if (!bridge) {
+			return Promise.resolve({ to: address, outcome: "failed", error: "Cross-host mesh relay is not configured." });
+		}
+		if (!this.remotePeer(host, to.pid)) {
+			return Promise.resolve({
+				to: address,
+				outcome: "failed",
+				error: `No live omp instance with pid ${to.pid} on ${host}.`,
+			});
+		}
+		const key = remotePeerKey(host, to.pid);
+		this.#wakes.sent(key);
+		if (priority === "urgent") this.#urgentWakes.sent(key);
+		const envelope: RemoteDeliveryEnvelope = {
+			id: crypto.randomUUID(),
+			fromHost: hostname(),
+			fromPid: process.pid,
+			from,
+			to: to.id ?? MAIN_AGENT_ID,
+			body,
+			...(progress ? { progress } : {}),
+			...(priority ? { priority } : {}),
+		};
+		return bridge.sendRequest({ host, pid: to.pid }, envelope).then(receipt => ({ ...receipt, to: address }));
+	}
+
 	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
 	noteUserInput(): void {
 		this.#wakes.attended();
@@ -212,6 +283,77 @@ export class AgentMesh {
 		this.#schedulePublish();
 	}
 
+	/**
+	 * Configure (or clear, with `null`) the cross-host NATS relay: announce
+	 * this instance on it and mirror remote rosters into {@link peers}.
+	 * `connectFn` replaces the NATS dialer; it exists for tests.
+	 */
+	setCrossHost(
+		config: MeshCrossHostConfig | null,
+		connectFn?: (config: MeshCrossHostConfig) => Promise<NatsClientLike>,
+	): void {
+		this.#bridge?.stop();
+		this.#bridge = undefined;
+		this.#clearRemotePeers();
+		if (!config) return;
+		this.#bridge = new MeshNatsBridge(
+			{
+				currentState: () =>
+					this.#buildState() ?? { project: this.#projectDir, sessionFile: null, status: "unknown", agents: [] },
+				peerAnnounced: (host, pid, state) => this.#upsertRemotePeer(host, pid, state),
+				peerGone: (host, pid) => this.#dropRemotePeer(host, pid),
+				deliverRemote: async envelope =>
+					this.#deliveryReceipt({
+						fromPid: envelope.fromPid,
+						from: envelope.from,
+						to: envelope.to,
+						body: envelope.body,
+						...(envelope.progress ? { progress: true } : {}),
+						...(envelope.priority ? { priority: envelope.priority } : {}),
+						fromHost: envelope.fromHost,
+					}),
+			},
+			config,
+			connectFn,
+		);
+		this.#bridge.start();
+	}
+
+	/** Relay lifecycle status for the mesh API. */
+	crossHostStatus(): MeshCrossHostStatus {
+		return {
+			enabled: this.#bridge !== undefined,
+			state: this.#bridge?.state ?? "off",
+			peers: this.#remotePeers.size,
+			...(this.#bridge?.lastError ? { lastError: this.#bridge.lastError } : {}),
+		};
+	}
+
+	/** Mirror one remote instance announced on the relay into the roster. */
+	#upsertRemotePeer(host: string, pid: number, state: MeshState): void {
+		if (host === hostname() && this.#peers.has(pid)) return;
+		const key = remotePeerKey(host, pid);
+		const isNew = !this.#remotePeers.has(key);
+		const peer: MeshPeer = { ...state, pid, host };
+		this.#remotePeers.set(key, peer);
+		if (isNew) this.#emitPeerEvent("up", peer);
+	}
+
+	/** Drop one remote instance from the roster. */
+	#dropRemotePeer(host: string, pid: number): void {
+		const key = remotePeerKey(host, pid);
+		const peer = this.#remotePeers.get(key);
+		if (!peer) return;
+		this.#remotePeers.delete(key);
+		this.#emitPeerEvent("down", peer);
+	}
+
+	/** Drop every remote instance (relay teardown). */
+	#clearRemotePeers(): void {
+		for (const peer of this.#remotePeers.values()) this.#emitPeerEvent("down", peer);
+		this.#remotePeers.clear();
+	}
+
 	/** Leave the room and dispose subscriptions and pending deliveries. */
 	stop(): void {
 		this.#lifetime.abort();
@@ -219,6 +361,9 @@ export class AgentMesh {
 		this.#unsubscribeReconnect?.();
 		this.#unsubscribeRegistry?.();
 		this.#tunnel?.close();
+		this.#bridge?.stop();
+		this.#bridge = undefined;
+		this.#clearRemotePeers();
 		this.#clearConnection();
 	}
 
@@ -314,8 +459,16 @@ export class AgentMesh {
 	}
 
 	#publishState(): void {
+		const state = this.#buildState();
+		if (!state) return;
+		if (this.#tunnel) this.#emit({ t: "state", state });
+		this.#bridge?.announce(state);
+	}
+
+	/** Current advertised state; undefined before the first canonical project resolves. */
+	#buildState() {
 		const project = this.#project;
-		if (!this.#tunnel || project === undefined) return;
+		if (project === undefined) return undefined;
 		const registry = AgentRegistry.global();
 		const main = registry.get(MAIN_AGENT_ID);
 		const sessionManager = this.#session.sessionManager;
@@ -331,20 +484,18 @@ export class AgentMesh {
 		}
 		const name = this.#resolveName(this.#aliasName ?? this.#deriveName());
 		this.#publishedName = name;
-		this.#emit({
-			t: "state",
-			state: {
-				project,
-				sessionFile,
-				sessionId: sessionManager.getSessionId(),
-				cwd: sessionManager.getCwd(),
-				status: main?.status ?? "unknown",
-				lastActivity: main?.lastActivity,
-				agents,
-				title: sessionManager.getSessionName(),
-				...(name ? { name } : {}),
-			},
-		});
+		return {
+			project,
+			sessionFile,
+			sessionId: sessionManager.getSessionId(),
+			cwd: sessionManager.getCwd(),
+			// Registry refs keep status loose; the mesh wire contract is the AgentStatus union.
+			status: (main?.status ?? "unknown") as MeshState["status"],
+			lastActivity: main?.lastActivity,
+			agents,
+			title: sessionManager.getSessionName(),
+			...(name ? { name } : {}),
+		};
 	}
 
 	/** Derived instance name: `<project-slug>-<title-slug>`; the title part is omitted without a session title. */
@@ -430,31 +581,56 @@ export class AgentMesh {
 	}
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
+		const receipt = await this.#deliveryReceipt({
+			fromPid: message.fromPid,
+			from: message.from,
+			to: message.to,
+			body: message.body,
+			...(message.progress ? { progress: true } : {}),
+			...(message.priority ? { priority: message.priority } : {}),
+		});
+		this.#emit({ t: "receipt", id: message.id, receipt });
+	}
+
+	/**
+	 * Apply the wake budget and hand one delivery (local room or cross-host
+	 * relay) to {@link IrcBus}; the receipt reports what happened.
+	 */
+	async #deliveryReceipt(args: {
+		fromPid: number;
+		from: string;
+		to: string;
+		body: string;
+		progress?: boolean;
+		priority?: MeshPriority;
+		fromHost?: string;
+	}) {
 		let receipt: IrcDeliveryReceipt;
-		const refusal = this.#wakeRefusal(message);
+		const refusal = this.#wakeRefusal(args);
 		if (refusal) {
-			receipt = { to: message.to, outcome: "failed", error: refusal };
+			receipt = { to: args.to, outcome: "failed", error: refusal };
 		} else {
 			const sender: PeerAddress = {
-				pid: message.fromPid,
-				...(message.from === MAIN_AGENT_ID ? {} : { id: message.from }),
+				pid: args.fromPid,
+				...(args.fromHost ? { host: args.fromHost } : {}),
+				...(args.from === MAIN_AGENT_ID ? {} : { id: args.from }),
 			};
 			const fromLabel = this.label(sender);
 			try {
 				receipt = await IrcBus.global().send({
 					from: formatPeerAddress(sender),
 					...(fromLabel ? { fromLabel } : {}),
-					to: message.to,
-					body: message.body,
+					to: args.to,
+					body: args.body,
 					localOnly: true,
-					...(message.progress ? { progress: true } : {}),
-					...(message.priority ? { priority: message.priority } : {}),
+					...(args.progress ? { progress: true } : {}),
+					...(args.priority ? { priority: args.priority } : {}),
 				});
 			} catch (error) {
-				receipt = { to: message.to, outcome: "failed", error: toError(error).message };
+				receipt = { to: args.to, outcome: "failed", error: toError(error).message };
 			}
 		}
-		this.#emit({ t: "receipt", id: message.id, receipt });
+		return receipt;
 	}
 
 	/**
@@ -463,14 +639,15 @@ export class AgentMesh {
 	 * budget; anything else spends the normal budget. `progress` messages are
 	 * never wakes.
 	 */
-	#wakeRefusal(message: Extract<MeshDown, { t: "deliver" }>) {
+	#wakeRefusal(message: { fromPid: number; fromHost?: string; progress?: boolean; priority?: MeshPriority }) {
 		if (message.progress || message.priority === "low") return undefined;
+		const peer = message.fromHost ? remotePeerKey(message.fromHost, message.fromPid) : String(message.fromPid);
 		const minutes = WAKE_WINDOW_MS / 60_000;
 		if (message.priority === "urgent") {
-			if (this.#urgentWakes.spend(message.fromPid)) return undefined;
+			if (this.#urgentWakes.spend(peer)) return undefined;
 			return `Refused: instance ${process.pid} accepts at most ${URGENT_WAKE_BUDGET} urgent messages per ${minutes} minutes from one peer until its user types.`;
 		}
-		if (this.#wakes.spend(message.fromPid)) return undefined;
+		if (this.#wakes.spend(peer)) return undefined;
 		return `Refused: instance ${process.pid} accepts at most ${WAKE_BUDGET} messages per ${minutes} minutes from one peer until its user types.`;
 	}
 }

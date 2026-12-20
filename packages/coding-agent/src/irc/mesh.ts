@@ -20,9 +20,12 @@ export function bindAgentMesh(projectDir: string, settings: Settings, session: A
 				const { AgentMesh }: typeof MeshLink = require("./mesh-link");
 				mesh = new AgentMesh(projectDir, session);
 				// A `setName` that arrived before the mesh existed applies now.
-				const { takeMeshNameAlias }: typeof MeshApi = require("./mesh-api");
+				const { takeMeshCrossHost, takeMeshNameAlias }: typeof MeshApi = require("./mesh-api");
 				const pendingName = takeMeshNameAlias();
 				if (pendingName !== undefined) mesh.setName(pendingName);
+				// A cross-host relay config that arrived before the mesh existed applies now.
+				const pendingCrossHost = takeMeshCrossHost();
+				if (pendingCrossHost) mesh.setCrossHost(pendingCrossHost);
 			}
 		} else {
 			const previous = mesh;
