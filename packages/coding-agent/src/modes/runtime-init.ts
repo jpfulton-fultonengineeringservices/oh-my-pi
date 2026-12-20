@@ -141,7 +141,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			setSessionName: async name => {
 				await session.sessionManager.setSessionName(name, "user");
 			},
-			mesh: createMeshApi(session.getAgentId() ?? MAIN_AGENT_ID),
+			mesh: createMeshApi(session.getAgentId?.() ?? MAIN_AGENT_ID),
 		},
 		// ExtensionContextActions
 		{

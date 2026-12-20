@@ -3640,7 +3640,7 @@ export class AcpAgent implements Agent {
 				setSessionName: async name => {
 					await record.session.sessionManager.setSessionName(name, "user");
 				},
-				mesh: createMeshApi(record.session.getAgentId() ?? MAIN_AGENT_ID),
+				mesh: createMeshApi(record.session.getAgentId?.() ?? MAIN_AGENT_ID),
 			},
 			{
 				getModel: () => record.session.model,
