@@ -186,6 +186,8 @@ export interface GoalUpdatedEvent {
 /** One roster peer as extensions see it: an agent, local or across the mesh. */
 export interface MeshPeerInfo {
 	pid: number;
+	/** Host of a remote peer; undefined for local ones. */
+	host?: string;
 	name?: string;
 	title?: string;
 	project: string;

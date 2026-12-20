@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DaemonClient, DaemonTunnel } from "../../src/daemon/protocol";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentMesh } from "../../src/irc/mesh-link";
+import type { NatsClientLike, NatsMsgLike } from "../../src/irc/mesh-nats";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 
@@ -101,6 +102,68 @@ function liveSession(delivered: Array<Record<string, any>>) {
 	} as unknown as AgentSession;
 }
 
+const relayEncoder = new TextEncoder();
+
+/** An async queue whose iterable yields pushed values, bridging sync pushes to `for await`. */
+function asyncQueue<T>() {
+	const queue: T[] = [];
+	let wake = Promise.withResolvers<void>();
+	return {
+		push(value: T) {
+			queue.push(value);
+			wake.resolve();
+			wake = Promise.withResolvers<void>();
+		},
+		iterable: {
+			async *[Symbol.asyncIterator]() {
+				for (;;) {
+					while (queue.length > 0) yield queue.shift()!;
+					await wake.promise;
+				}
+			},
+		},
+	};
+}
+
+/** The NATS subset the relay bridge uses, with a pushable announce queue. */
+class FakeNats implements NatsClientLike {
+	readonly announceQueue = asyncQueue<NatsMsgLike>();
+	readonly idleQueue = asyncQueue<NatsMsgLike>();
+	readonly statusQueue = asyncQueue<{ type: string }>();
+
+	publish() {}
+
+	async request(): Promise<NatsMsgLike> {
+		throw Object.assign(new Error("no route"), { code: "503" });
+	}
+
+	subscribe(subject: string) {
+		return subject === "omp.mesh.v4.announce" ? this.announceQueue.iterable : this.idleQueue.iterable;
+	}
+
+	async close() {}
+
+	status() {
+		return this.statusQueue.iterable;
+	}
+}
+
+async function waitForRelayUp(room: FakeRoom) {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (room.mesh.crossHostStatus().state === "up") return;
+		await settle(5);
+	}
+	throw new Error("cross-host relay never came up");
+}
+
+async function waitForPeer(room: FakeRoom, check: () => boolean) {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (check()) return;
+		await settle(5);
+	}
+	throw new Error("peer never appeared in the roster");
+}
+
 describe("agent mesh v3/v4 wire compatibility", () => {
 	let dir: string;
 	const rooms: AgentMesh[] = [];
@@ -161,6 +224,46 @@ describe("agent mesh v3/v4 wire compatibility", () => {
 		const receipt = await room.mesh.send({ pid: 777777 }, "Main", "is anyone there?");
 		expect(receipt.outcome).toBe("failed");
 		expect(receipt.error).toContain("No live omp instance with pid 777777");
+	});
+
+	test("send to a remote host without a relay refuses with a failed receipt", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const receipt = await room.mesh.send({ host: "otherhost", pid: 4242 }, "Main", "cross-host?");
+		expect(receipt.outcome).toBe("failed");
+		expect(receipt.error).toContain("Cross-host mesh relay is not configured.");
+		expect(receipt.to).toBe("otherhost:4242");
+	});
+
+	test("a same-host peer announced on the relay before the roster names it appears once", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const project = room.mesh.project!;
+		const fake = new FakeNats();
+		room.mesh.setCrossHost({ servers: ["nats://fake:4222"] }, async () => fake);
+		await waitForRelayUp(room);
+		// Another instance on THIS host announces on the relay before the room roster names it.
+		fake.announceQueue.push({
+			data: relayEncoder.encode(
+				JSON.stringify({
+					host: hostname(),
+					pid: 555001,
+					project,
+					sessionFile: null,
+					status: "unknown",
+					agents: [],
+				}),
+			),
+			respond: () => true,
+		});
+		await waitForPeer(room, () => room.mesh.remotePeer(hostname(), 555001) !== undefined);
+		expect(room.mesh.peers().filter(peer => peer.pid === 555001)).toHaveLength(1);
+		// The roster now names the same pid locally: the relay copy must not double it.
+		room.feed({ t: "roster", peers: [{ pid: 555001, project, status: "idle" }] });
+		await waitForPeer(room, () => room.mesh.peer(555001) !== undefined);
+		expect(room.mesh.peers().filter(peer => peer.pid === 555001)).toHaveLength(1);
 	});
 
 	test("a v3-shaped deliver (no priority key) degrades to a normal wake", async () => {
