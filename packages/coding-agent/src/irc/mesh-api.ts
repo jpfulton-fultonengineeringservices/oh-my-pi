@@ -151,14 +151,23 @@ const unavailableMesh: MeshActions = {
 	peers: () => [],
 	send: async ({ to }) => ({ to, outcome: "failed", error: MESH_UNAVAILABLE }),
 	broadcast: async () => [{ to: "*", outcome: "failed", error: MESH_UNAVAILABLE }],
-	setName: () => {},
-	setCrossHost: () => {},
+	// Config pushes stash rather than drop: a factory-time capture (before the
+	// session's wiring lands) survives until bindAgentMesh creates the link and
+	// applies the pending name alias and cross-host config.
+	setName: (name) => {
+		setMeshNameAlias(name);
+	},
+	setCrossHost: (config) => {
+		setMeshCrossHost(config ?? undefined);
+	},
 	crossHostStatus: () => ({ enabled: false, state: "off", peers: 0 }),
 };
 
 /**
  * Frozen `pi.mesh` stub for sessions without mesh wiring, and for factory
  * captures made before the session's wiring lands. Extensions should access
- * `pi.mesh` inside handlers and tool executes, not at factory time.
+ * `pi.mesh` inside handlers and tool executes, not at factory time. Config
+ * pushes (`setName`, `setCrossHost`) are the exception: they stash here and
+ * are applied when the link joins, so factory-time configuration is not lost.
  */
 export const UNAVAILABLE_MESH: MeshActions = Object.freeze(unavailableMesh);
