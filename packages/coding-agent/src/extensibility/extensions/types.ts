@@ -131,6 +131,9 @@ import type {
 	CacheWarmingDecisionEventResult,
 	ContextEvent,
 	GoalUpdatedEvent,
+	MeshMessageEvent,
+	MeshPeerEvent,
+	MeshPeerInfo,
 	RetryFallbackAppliedEvent,
 	RetryFallbackSucceededEvent,
 	SessionBeforeBranchEvent,
@@ -164,6 +167,7 @@ import type {
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../shared-events";
+import type { IrcDeliveryReceipt, MeshPriority } from "../../irc/irc-types";
 import type { SessionControlContext } from "../session-handler-types";
 import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
@@ -2061,7 +2065,9 @@ export type ExtensionEvent =
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
 	| ModeChangedEvent
-	| AgentViewChangedEvent;
+	| AgentViewChangedEvent
+	| MeshMessageEvent
+	| MeshPeerEvent;
 
 // ============================================================================
 // Event Results
@@ -2350,6 +2356,15 @@ export interface ExtensionAPI {
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
 	on(event: "mcp_notification", handler: ExtensionHandler<McpNotificationEvent>): void;
 	on(event: "link_activate", handler: ExtensionHandler<LinkActivateEvent>): void;
+	on(event: "mesh:message", handler: ExtensionHandler<MeshMessageEvent>): void;
+	on(event: "mesh:peer", handler: ExtensionHandler<MeshPeerEvent>): void;
+
+	// =========================================================================
+	// Agent Mesh
+	// =========================================================================
+
+	/** The agent mesh surface: roster, direct send, broadcast, roster name. */
+	mesh: MeshActions;
 
 	// =========================================================================
 	// Tool Registration
@@ -2871,6 +2886,30 @@ export interface ExtensionRuntimeState {
 	getShortcutConflict(shortcut: KeyId, extensionPath: string): ShortcutConflict | undefined;
 }
 
+/**
+ * The agent mesh surface exposed to extensions as `pi.mesh`.
+ *
+ * Addressing follows the IRC bus: `<pid>` or `<pid>/<agent-id>` names another
+ * instance's agent; any other id names a local one.
+ */
+export interface MeshActions {
+	/** Roster peers visible to this agent. */
+	peers(): MeshPeerInfo[];
+	/** Send one direct message; cross-instance via the mesh, local via the IRC bus. */
+	send(params: { to: string; body: string; priority?: MeshPriority }): Promise<IrcDeliveryReceipt>;
+	/**
+	 * Broadcast a message: `"all"` or `"project"` expands to the roster (every
+	 * project, or this one), or pass an explicit recipient list.
+	 */
+	broadcast(params: {
+		target: "all" | "project" | string[];
+		body: string;
+		priority?: MeshPriority;
+	}): Promise<IrcDeliveryReceipt[]>;
+	/** Set this instance's roster name; `undefined` restores the derived name. */
+	setName(name: string | undefined): void;
+}
+
 /** Action implementations for ExtensionAPI methods. */
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
@@ -2888,6 +2927,7 @@ export interface ExtensionActions {
 	setServiceTier?: SetServiceTierHandler;
 	getSessionName: () => string | undefined;
 	setSessionName: (name: string) => Promise<void>;
+	mesh?: MeshActions;
 }
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */

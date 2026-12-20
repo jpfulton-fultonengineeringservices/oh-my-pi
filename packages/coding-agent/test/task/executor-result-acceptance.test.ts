@@ -731,6 +731,7 @@ describe("runSubprocess result acceptance", () => {
 			isStreaming: () => false,
 			planModeEnabled: () => false,
 			emitSessionEvent: async () => {},
+			emitMeshExtensionEvent: () => {},
 			wakeForIrc: (records: AgentMessage[]) => {
 				finish = observer(records);
 			},

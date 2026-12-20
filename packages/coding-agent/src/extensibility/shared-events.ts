@@ -18,6 +18,8 @@ import type { AssistantRetryRecovery, ToolResultMessage, UserContentBlock } from
 import type { Rule } from "../capability/rule";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
+import type { MeshPriority } from "../irc/irc-types";
+import type { AgentStatus } from "../registry/agent-hub-types";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { CacheWarmingAction, CacheWarmingRentMethod } from "../session/cache-warmer";
 import type { TodoItem } from "../tools/details/todo";
@@ -177,6 +179,42 @@ export interface GoalUpdatedEvent {
 	type: "goal_updated";
 	goal: Goal | null;
 	state?: GoalModeState;
+}
+
+// Mesh: roster peers and message deliveries relayed to extensions.
+
+/** One roster peer as extensions see it: an agent, local or across the mesh. */
+export interface MeshPeerInfo {
+	pid: number;
+	name?: string;
+	title?: string;
+	project: string;
+	sessionId?: string;
+	status: AgentStatus | "unknown";
+	cwd?: string;
+}
+
+/** A message delivered (or attempted) through the IRC bridge. */
+export interface MeshMessageEvent {
+	type: "mesh:message";
+	id: string;
+	from: string;
+	fromLabel?: string;
+	to: string;
+	body: string;
+	priority?: MeshPriority;
+	replyTo?: string;
+	broadcast?: boolean;
+	progress?: boolean;
+	wakeRelay?: boolean;
+	outcome: "injected" | "woken";
+}
+
+/** A roster peer joined or left the mesh. */
+export interface MeshPeerEvent {
+	type: "mesh:peer";
+	action: "up" | "down";
+	peer: MeshPeerInfo;
 }
 
 export type SessionEvent =

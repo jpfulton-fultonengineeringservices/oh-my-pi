@@ -41,6 +41,7 @@ import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loade
 import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
+import { UNAVAILABLE_MESH } from "../../irc/mesh-api";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
 import type {
 	AssistantTextRenderer,
@@ -51,6 +52,7 @@ import type {
 	ExtensionFactory,
 	ExtensionRuntime as IExtensionRuntime,
 	LoadExtensionsResult,
+	MeshActions,
 	MessageRenderer,
 	PreparedExtension,
 	ProviderConfig,
@@ -128,6 +130,8 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+	/** Replaced with the real surface during runner initialization; undefined until then. */
+	mesh?: MeshActions;
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -471,6 +475,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	setSessionName(name: string): Promise<void> {
 		return this.runtime.setSessionName(name);
+	}
+
+	get mesh() {
+		return this.runtime.mesh ?? UNAVAILABLE_MESH;
 	}
 
 	registerProvider(name: string, config: ProviderConfig): void {
