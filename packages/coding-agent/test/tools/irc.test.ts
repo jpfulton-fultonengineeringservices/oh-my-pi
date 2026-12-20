@@ -436,6 +436,7 @@ describe("IRC", () => {
 				isStreaming: () => false,
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
+				emitMeshExtensionEvent: () => {},
 				wakeForIrc: wake,
 			} as unknown as IrcBridgeHost);
 			const session = {
