@@ -2879,6 +2879,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			description: cmd.description ?? "(hook command)",
 			...slashIconFields("extension"),
 			getArgumentCompletions: cmd.getArgumentCompletions,
+			getAutocompleteDescription: cmd.getAutocompleteDescription,
 		}));
 		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
 			const complete = loaded.command.getArgumentCompletions?.bind(loaded.command);

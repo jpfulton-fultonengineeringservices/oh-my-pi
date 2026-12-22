@@ -2164,6 +2164,8 @@ export interface RegisteredCommand {
 	extensionPath: string;
 	description?: string;
 	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null;
+	/** Dynamic display-only description for slash-command autocomplete. Must be synchronous and side-effect free. */
+	getAutocompleteDescription?: () => string | undefined;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }
 
@@ -2441,6 +2443,7 @@ export interface ExtensionAPI {
 		options: {
 			description?: string;
 			getArgumentCompletions?: RegisteredCommand["getArgumentCompletions"];
+			getAutocompleteDescription?: RegisteredCommand["getAutocompleteDescription"];
 			handler: RegisteredCommand["handler"];
 		},
 	): void;
