@@ -128,8 +128,8 @@ import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compa
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
-import type { SessionTreeUsage } from "../extensibility/extensions/types";
-import { getSessionTreeUsage } from "./agent-hub-runtime";
+import type { SessionRouteStats, SessionTreeUsage } from "../extensibility/extensions/types";
+import { getSessionRouteStats as buildSessionRouteStats, getSessionTreeUsage } from "./agent-hub-runtime";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
 import { DEFAULT_USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
@@ -4254,6 +4254,23 @@ export class InteractiveMode implements InteractiveModeContext {
 			mainSessionManager: this.sessionManager,
 			mainAdvisorCost: this.session.getAdvisorCost(),
 			epoch: this.#sessionTreeEpoch,
+		});
+	}
+
+	/**
+	 * Per-request model-route stats for the current session tree, or undefined
+	 * when the host does not support it (collab guest, pre-init).
+	 */
+	getSessionRouteStats(options?: { includeSamples?: boolean }): SessionRouteStats | undefined {
+		if (this.collabGuest) return undefined;
+		const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
+		void this.session.hydratePersistedSubagents();
+		return buildSessionRouteStats({
+			refs: AgentRegistry.global().list(),
+			observers: this.#observerRegistry,
+			rootSessionFile,
+			mainSessionManager: this.sessionManager,
+			includeSamples: options?.includeSamples,
 		});
 	}
 

@@ -1399,6 +1399,9 @@
 				"upstreamModel": {
 					"type": "string"
 				},
+				"servedModel": {
+					"type": "string"
+				},
 				"errorMessage": {
 					"type": "string"
 				},

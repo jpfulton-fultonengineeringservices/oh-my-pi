@@ -338,6 +338,7 @@ class AssistantMessage(TypedDict):
     responseId: NotRequired[str]
     upstreamProvider: NotRequired[str]
     upstreamModel: NotRequired[str]
+    servedModel: NotRequired[str]
     errorMessage: NotRequired[str]
     errorStatus: NotRequired[int]
     errorId: NotRequired[float]

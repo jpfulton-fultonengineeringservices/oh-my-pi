@@ -151,6 +151,7 @@ export interface AssistantMessage {
 	responseId?: string;
 	upstreamProvider?: string;
 	upstreamModel?: string;
+	servedModel?: string;
 	errorMessage?: string;
 	errorStatus?: number;
 	errorId?: number;

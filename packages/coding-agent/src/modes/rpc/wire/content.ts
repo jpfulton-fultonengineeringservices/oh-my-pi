@@ -134,6 +134,7 @@ export const messageDefs = {
 		"responseId?": "string",
 		"upstreamProvider?": "string",
 		"upstreamModel?": "string",
+		"servedModel?": "string",
 		usage: "Usage",
 		stopReason: "StopReason",
 		"errorMessage?": "string",

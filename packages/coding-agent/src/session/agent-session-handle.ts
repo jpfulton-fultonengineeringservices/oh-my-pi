@@ -55,6 +55,7 @@ import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionRouteSample } from "./route-stats";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -70,6 +71,8 @@ export interface AgentSessionManagerHandle {
 	getUsageStatistics(): UsageStatistics;
 	/** Spend the session held when it was forked; its counters start from zero above it. */
 	getForkBaseline(): SessionSpend | undefined;
+	/** Per-request route samples for this session's own assistant turns, when the handle exposes them. */
+	getRouteSamples?(): readonly SessionRouteSample[];
 }
 
 /** Live agent-loop state other agents' code reads on a session it does not own. */

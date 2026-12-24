@@ -1784,6 +1784,13 @@ export interface AssistantMessage {
 	 */
 	upstreamModel?: string;
 	/**
+	 * Concrete model id a gateway reported serving this turn, from response
+	 * headers (`x-jev-router-selected-model`, then `x-litellm-model-name`).
+	 * Observability/stats only: unlike `upstreamModel`, never used for replay
+	 * or reasoning-carry decisions.
+	 */
+	servedModel?: string;
+	/**
 	 * Service tier the provider reported serving this turn, when the API echoes
 	 * one (`response.service_tier`), falling back to the tier the request carried
 	 * when the response omits the echo. Absent when the provider reports no tier

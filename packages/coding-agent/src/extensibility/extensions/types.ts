@@ -115,6 +115,7 @@ import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/ag
 import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { SessionRouteStats } from "../../session/route-stats";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import type { ApprovalMode } from "../../tools/approval";
@@ -179,6 +180,16 @@ export type { KeybindingsManager } from "../../config/keybindings/keybindings";
 export type { AppKeybinding, Keybinding } from "../../config/keybindings/app-keybindings";
 export type { ExecOptions, ExecResult } from "../../exec/exec";
 export type { AgentToolResult, AgentToolUpdateCallback };
+export type {
+	ModelRouteStats,
+	RouteKind,
+	RouteKindStats,
+	RouteRequestSample,
+	RouteServedModelStats,
+	RouteSeriesStats,
+	SessionRouteSample,
+	SessionRouteStats,
+} from "../../session/route-stats";
 
 // ============================================================================
 // UI Context
@@ -1067,6 +1078,12 @@ export interface ExtensionContext {
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
 	/** Get a tree-shaped usage snapshot for this session and all its subagents/advisors. */
 	getSessionTreeUsage?(): SessionTreeUsage | undefined;
+	/**
+	 * Get a per-request model-route stats snapshot for this session tree
+	 * (main + subagents + advisors). Pass `includeSamples: true` to include the
+	 * per-request samples in the returned snapshot.
+	 */
+	getSessionRouteStats?(options?: { includeSamples?: boolean }): SessionRouteStats | undefined;
 	/**
 	 * Cancel a running async job this session owns (an id from {@link getAsyncJobSnapshot}), as `/jobs kill <id>`
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
@@ -2964,6 +2981,7 @@ export interface ExtensionContextActions {
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 	getSessionTreeUsage?: () => SessionTreeUsage | undefined;
+	getSessionRouteStats?: (options?: { includeSamples?: boolean }) => SessionRouteStats | undefined;
 }
 
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). */

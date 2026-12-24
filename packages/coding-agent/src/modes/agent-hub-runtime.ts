@@ -15,6 +15,15 @@ import type { SessionTreeUsage, SessionTreeUsageNode } from "../extensibility/ex
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import {
+	aggregateRouteSamples,
+	collectSessionRouteSamples,
+	type RouteKind,
+	type RouteRequestSample,
+	type SessionRouteSample,
+	type SessionRouteStats,
+} from "../session/route-stats";
+import type { SessionEntry } from "../session/session-entries";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
@@ -358,4 +367,144 @@ export function getSessionTreeUsage(args: {
 		complete,
 		nodes,
 	};
+}
+
+interface PersistedRouteSampleCacheEntry {
+	mtimeMs: number;
+	size: number;
+	samples: readonly SessionRouteSample[];
+}
+
+const PERSISTED_ROUTE_SAMPLE_CACHE_LIMIT = 128;
+const persistedRouteSampleCache = new Map<string, PersistedRouteSampleCacheEntry>();
+
+/**
+ * Route samples from a persisted child/advisor transcript, or `undefined` when
+ * the file cannot be read. Stat-keyed memo keeps repeat snapshots off disk.
+ */
+function readPersistedRouteSamples(file: string): readonly SessionRouteSample[] | undefined {
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(file);
+	} catch {
+		persistedRouteSampleCache.delete(file);
+		return undefined;
+	}
+	const cached = persistedRouteSampleCache.get(file);
+	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.samples;
+	let text: string;
+	try {
+		text = fs.readFileSync(file, "utf8");
+	} catch {
+		persistedRouteSampleCache.delete(file);
+		return undefined;
+	}
+	const entries = parseSessionEntries(text).filter((entry): entry is SessionEntry => entry.type !== "session");
+	const samples = collectSessionRouteSamples(entries);
+	persistedRouteSampleCache.delete(file);
+	persistedRouteSampleCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, samples });
+	if (persistedRouteSampleCache.size > PERSISTED_ROUTE_SAMPLE_CACHE_LIMIT) {
+		const oldest = persistedRouteSampleCache.keys().next().value;
+		if (oldest !== undefined) persistedRouteSampleCache.delete(oldest);
+	}
+	return samples;
+}
+
+/**
+ * Build a per-request route statistics snapshot for the full session tree
+ * (main + subagents + advisors). Node membership mirrors {@link getSessionTreeUsage}
+ * so the row and the tree-wide totals cover the same tree.
+ */
+export function getSessionRouteStats(args: {
+	refs: readonly AgentRef[];
+	observers: SessionObserverRegistry;
+	rootSessionFile: string | undefined;
+	mainSessionManager: {
+		getSessionId(): string;
+		getSessionFile(): string | undefined;
+		getRouteSamples(): readonly SessionRouteSample[];
+	};
+	includeSamples?: boolean;
+}): SessionRouteStats {
+	const { refs, observers, rootSessionFile, mainSessionManager, includeSamples } = args;
+	const samples: RouteRequestSample[] = [];
+	let complete = true;
+	const seenSessionFiles = new Set<string>();
+	const rootSessionId = mainSessionManager.getSessionId();
+	const rootSessionFileResolved = mainSessionManager.getSessionFile();
+	if (rootSessionFileResolved) seenSessionFiles.add(rootSessionFileResolved);
+	if (rootSessionFile) seenSessionFiles.add(rootSessionFile);
+
+	for (const sample of mainSessionManager.getRouteSamples()) {
+		samples.push({ ...sample, kind: "main" });
+	}
+
+	for (const ref of refs) {
+		if (ref.id === MAIN_AGENT_ID) continue;
+		if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) continue;
+		const observed = observers.getSession(ref.id);
+		const inTree = ref.sessionFile
+			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+			: observed !== undefined;
+		if (!inTree) continue;
+		if (ref.sessionFile && seenSessionFiles.has(ref.sessionFile)) continue;
+		if (ref.sessionFile) seenSessionFiles.add(ref.sessionFile);
+		const kind: RouteKind = ref.kind === "advisor" ? "advisor" : "subagent";
+		const liveSamples = ref.session?.sessionManager?.getRouteSamples?.();
+		if (liveSamples) {
+			for (const sample of liveSamples) samples.push({ ...sample, kind });
+			continue;
+		}
+		if (!ref.sessionFile) {
+			complete = false;
+			continue;
+		}
+		const persisted = readPersistedRouteSamples(ref.sessionFile);
+		if (!persisted) {
+			complete = false;
+			continue;
+		}
+		for (const sample of persisted) samples.push({ ...sample, kind });
+	}
+
+	const advisorIds = new Set<string>();
+	for (const ref of refs) {
+		if (ref.id === MAIN_AGENT_ID) continue;
+		if (ref.kind !== "advisor") continue;
+		const parentIsRoot = !ref.parentId || ref.parentId === MAIN_AGENT_ID;
+		if (!parentIsRoot) continue;
+		if (ref.sessionFile && seenSessionFiles.has(ref.sessionFile)) continue;
+		if (ref.sessionFile) seenSessionFiles.add(ref.sessionFile);
+		if (advisorIds.has(ref.id)) continue;
+		advisorIds.add(ref.id);
+		const liveSamples = ref.session?.sessionManager?.getRouteSamples?.();
+		if (liveSamples) {
+			for (const sample of liveSamples) samples.push({ ...sample, kind: "advisor" });
+			continue;
+		}
+		if (!ref.sessionFile) {
+			complete = false;
+			continue;
+		}
+		const persisted = readPersistedRouteSamples(ref.sessionFile);
+		if (!persisted) {
+			complete = false;
+			continue;
+		}
+		for (const sample of persisted) samples.push({ ...sample, kind: "advisor" });
+	}
+
+	const aggregate = aggregateRouteSamples(samples);
+	const stats: SessionRouteStats = {
+		rootSessionId,
+		rootSessionFile: rootSessionFileResolved,
+		generatedAt: Date.now(),
+		complete,
+		requests: aggregate.requests,
+		totalCost: aggregate.totalCost,
+		tokPerSec: aggregate.tokPerSec,
+		routes: aggregate.routes,
+	};
+	if (includeSamples) stats.samples = samples;
+	return stats;
 }

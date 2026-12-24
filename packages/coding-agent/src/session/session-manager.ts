@@ -115,6 +115,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { readSessionHeaderIdSync } from "./session-header-id";
+import { type SessionRouteSample, routeSampleFromEntry } from "./route-stats";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -684,6 +685,8 @@ export class SessionEntryIndex {
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
+	/** Per-request route samples, appended as assistant turns land (clock order of insertion). */
+	#routeSamples: SessionRouteSample[] = [];
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -721,6 +724,7 @@ export class SessionEntryIndex {
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
+		this.#routeSamples = [];
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
@@ -738,6 +742,10 @@ export class SessionEntryIndex {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
 		this.#entriesById.set(entry.id, entry);
+		if (isNew) {
+			const routeSample = routeSampleFromEntry(entry);
+			if (routeSample) this.#routeSamples.push(routeSample);
+		}
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
@@ -813,6 +821,11 @@ export class SessionEntryIndex {
 
 	leafEntry(): SessionEntry | undefined {
 		return this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
+	}
+
+	/** Incremental per-request route samples, in insertion order. */
+	routeSamples(): readonly SessionRouteSample[] {
+		return this.#routeSamples;
 	}
 
 	setLeaf(id: string | null): void {
@@ -4258,6 +4271,11 @@ export class SessionManager {
 
 	getUsageStatistics(): UsageStatistics {
 		return this.#index.usageSnapshot();
+	}
+
+	/** Per-request route samples for this session's own assistant turns (no subagents). */
+	getRouteSamples(): readonly SessionRouteSample[] {
+		return this.#index.routeSamples();
 	}
 
 	/** Prompt-cache counters for this session's own assistant turns since the latest compaction or reset. */

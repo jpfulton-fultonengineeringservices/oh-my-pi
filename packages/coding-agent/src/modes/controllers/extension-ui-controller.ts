@@ -437,6 +437,7 @@ export class ExtensionUiController {
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 			getSessionTreeUsage: () => this.ctx.getSessionTreeUsage?.(),
+			getSessionRouteStats: options => this.ctx.getSessionRouteStats?.(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => session.getContextUsage(),

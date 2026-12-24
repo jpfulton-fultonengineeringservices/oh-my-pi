@@ -682,6 +682,7 @@ export class ExtensionRunner {
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#getSessionTreeUsageFn?: ExtensionContextActions["getSessionTreeUsage"];
+	#getSessionRouteStatsFn?: ExtensionContextActions["getSessionRouteStats"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#asyncJobs?: ExtensionAsyncJobAccess;
 	/** Closers of `ctx.startAgent` agents that outlive their turns; run at session shutdown. */
@@ -1094,6 +1095,7 @@ export class ExtensionRunner {
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 		this.#getSessionTreeUsageFn = contextActions.getSessionTreeUsage;
+		this.#getSessionRouteStatsFn = contextActions.getSessionRouteStats;
 
 		// Command context actions (optional, only for interactive mode)
 		if (commandContextActions) {
@@ -2196,6 +2198,7 @@ export class ExtensionRunner {
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			getSessionTreeUsage: () => this.#getSessionTreeUsageFn?.(),
+			getSessionRouteStats: options => this.#getSessionRouteStatsFn?.(options),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,

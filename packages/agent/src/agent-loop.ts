@@ -556,6 +556,15 @@ function snapshotAssistantContentBlock(block: AssistantContentBlock): AssistantC
 	}
 }
 
+function applyGatewayServedModel(
+	message: AssistantMessage,
+	headers: Readonly<Record<string, string>> | undefined,
+): void {
+	if (!headers || message.servedModel) return;
+	const served = headers["x-jev-router-selected-model"]?.trim() || headers["x-litellm-model-name"]?.trim();
+	if (served) message.servedModel = served;
+}
+
 function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
 	return {
 		...message,
@@ -2613,6 +2622,7 @@ async function streamAssistantResponse(
 					config,
 					stream,
 					requestSignal,
+					capturedHeaders,
 				);
 				await finishChat(aborted);
 				return aborted;
@@ -2669,6 +2679,9 @@ async function streamAssistantResponse(
 									retainCompletedToolCalls(result, completedToolCallIds),
 									context.tools ?? [],
 								);
+						// Stamp before the Harmony check: a leak interruption throws this
+						// message out to the outer loop's recovery, which re-emits it.
+						applyGatewayServedModel(finalMessage, capturedHeaders);
 						if (harmonyMitigationEnabled) {
 							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
 							if (detection) {
@@ -2935,6 +2948,9 @@ async function streamAssistantResponse(
 					retainCompletedToolCalls(await response.result(), completedToolCallIds),
 					context.tools ?? [],
 				);
+				// Stamp before the Harmony check: a leak interruption throws this
+				// message out to the outer loop's recovery, which re-emits it.
+				applyGatewayServedModel(trailing, capturedHeaders);
 				if (harmonyMitigationEnabled) {
 					const detection = detectHarmonyLeakInAssistantMessage(trailing);
 					if (detection) {
@@ -3141,6 +3157,7 @@ function emitAbortedAssistantMessage(
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	requestSignal: AbortSignal | undefined,
+	headers?: Readonly<Record<string, string>>,
 ): AssistantMessage {
 	const model = config.getModel?.() ?? config.model;
 	const errorMessage = abortReasonText(requestSignal);
@@ -3169,6 +3186,7 @@ function emitAbortedAssistantMessage(
 				errorId,
 				timestamp: Date.now(),
 			};
+	applyGatewayServedModel(base, headers);
 	// Only tool calls that reached `toolcall_end` survive abort/error replay. A
 	// labeled user interrupt still surfaces through `errorMessage`, but partial
 	// tool arguments are unsafe to keep and can carry incomplete provider IDs.
