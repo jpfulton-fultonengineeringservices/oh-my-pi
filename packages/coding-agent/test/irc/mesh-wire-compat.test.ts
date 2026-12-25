@@ -130,10 +130,12 @@ class FakeNats implements NatsClientLike {
 	readonly announceQueue = asyncQueue<NatsMsgLike>();
 	readonly idleQueue = asyncQueue<NatsMsgLike>();
 	readonly statusQueue = asyncQueue<{ type: string }>();
+	requestImpl?: (subject: string, payload?: Uint8Array) => Promise<NatsMsgLike>;
 
 	publish() {}
 
-	async request(): Promise<NatsMsgLike> {
+	async request(subject: string, payload?: Uint8Array): Promise<NatsMsgLike> {
+		if (this.requestImpl) return this.requestImpl(subject, payload);
 		throw Object.assign(new Error("no route"), { code: "503" });
 	}
 
@@ -234,6 +236,28 @@ describe("agent mesh v3/v4 wire compatibility", () => {
 		expect(receipt.outcome).toBe("failed");
 		expect(receipt.error).toContain("Cross-host mesh relay is not configured.");
 		expect(receipt.to).toBe("otherhost:4242");
+	});
+
+	test("send to a bridge inbox at pid 0 skips the announce check and reaches the NATS inbox", async () => {
+		const room = fakeRoom({ agents: 4 }, dir);
+		rooms.push(room.mesh);
+		await waitForLink(room);
+		const requests: Array<{ subject: string; envelope: Record<string, unknown> }> = [];
+		const fake = new FakeNats();
+		fake.requestImpl = async (subject, payload) => {
+			requests.push({ subject, envelope: JSON.parse(new TextDecoder().decode(payload!)) });
+			return {
+				data: relayEncoder.encode(JSON.stringify({ outcome: "injected" })),
+				respond: () => true,
+			} as NatsMsgLike;
+		};
+		room.mesh.setCrossHost({ servers: ["nats://fake:4222"] }, async () => fake);
+		await waitForRelayUp(room);
+		const receipt = await room.mesh.send({ host: "herald-bridge", pid: 0, id: "operator" }, "Main", "ack");
+		expect(receipt).toEqual({ to: "herald-bridge:0/operator", outcome: "injected" });
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.subject).toBe("omp.mesh.v4.inbox.herald-bridge.0");
+		expect(requests[0]!.envelope).toMatchObject({ from: "Main", to: "operator", body: "ack" });
 	});
 
 	test("a same-host peer announced on the relay before the roster names it appears once", async () => {

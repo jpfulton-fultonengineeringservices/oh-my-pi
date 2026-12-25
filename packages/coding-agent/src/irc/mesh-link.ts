@@ -245,7 +245,11 @@ export class AgentMesh {
 		if (!bridge) {
 			return Promise.resolve({ to: address, outcome: "failed", error: "Cross-host mesh relay is not configured." });
 		}
-		if (!this.remotePeer(host, to.pid)) {
+		// pid 0 is never a real omp process: it addresses a bridge/infrastructure
+		// inbox (e.g. `herald-bridge:0/operator`), which does not announce on the
+		// mesh. Send the request anyway — the bridge replies with a receipt or
+		// the request times out honestly.
+		if (to.pid !== 0 && !this.remotePeer(host, to.pid)) {
 			return Promise.resolve({
 				to: address,
 				outcome: "failed",

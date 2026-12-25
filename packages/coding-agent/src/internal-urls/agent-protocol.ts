@@ -67,8 +67,10 @@ import type {
 } from "./types";
 
 /**
- * A `agent://<pid>[/<id>[/<json-path>]]` URL: an agent of the omp instance
- * with that pid. This process's own pid reads as a local address.
+ * A `agent://<pid>[/<id>[/<json-path>]]` or `agent://<host>:<pid>[/<id>]` URL:
+ * an agent of the omp instance with that pid (and host, for a remote peer or a
+ * bridge endpoint such as `herald-bridge:0`). This process's own pid reads as a
+ * local address.
  */
 interface PidTarget {
 	address: PeerAddress;
@@ -78,10 +80,20 @@ interface PidTarget {
 }
 
 function pidTarget(url: InternalUrl): PidTarget | undefined {
-	const host = url.rawHost || url.hostname;
-	if (!/^\d+$/.test(host)) return undefined;
+	// A plain `URL` parses `host:0` as hostname+port; `parseInternalUrl` keeps the raw host.
+	const host = url.rawHost || (url.port ? `${url.hostname}:${url.port}` : url.hostname);
+	const remote = /^([A-Za-z0-9._-]+):(\d+)$/.exec(host);
+	if (!/^\d+$/.test(host) && !remote) return undefined;
 	const [id, ...segments] = url.pathname.split("/").filter(Boolean).map(decodeSegment);
 	if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in PID-qualified URL.");
+	if (remote) {
+		const pid = Number(remote[2]);
+		return {
+			address: { host: remote[1]!, pid, ...(id ? { id } : {}) },
+			segments,
+			local: false,
+		};
+	}
 	const pid = Number(host);
 	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
 }
@@ -93,7 +105,8 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 function peerLines(peers: MeshPeer[], now: number): string {
 	return peers
 		.map(peer => {
-			const head = `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
+			const address = peer.host ? `${peer.host}:${peer.pid}` : String(peer.pid);
+			const head = `- agent://${address} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
 			const details: string[] = [];
 			if (peer.cwd) details.push(`cwd ${peer.cwd}`);
 			if (peer.sessionFile) details.push(`session ${peer.sessionFile}`);
@@ -109,6 +122,7 @@ function peerLines(peers: MeshPeer[], now: number): string {
 /** {@link MeshPeer} as `agent://peers?json` lists it: a stable shape for external tools. */
 function peerJson(peer: MeshPeer) {
 	return {
+		...(peer.host ? { host: peer.host } : {}),
 		pid: peer.pid,
 		project: peer.project,
 		cwd: peer.cwd ?? null,
@@ -546,7 +560,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 
 	/** An agent of another omp instance, read from that instance's session files. */
 	async #resolvePeer(url: InternalUrl, target: PidTarget): Promise<InternalResource> {
-		const { pid, id } = target.address;
+		const { host, pid, id } = target.address;
+		if (host !== undefined) {
+			throw new Error(
+				`Remote agent ${formatPeerAddress(target.address)} is messageable (write agent://${formatPeerAddress(target.address)}) but its transcript is not readable from this instance.`,
+			);
+		}
 		const peer = agentMesh()?.peer(pid);
 		if (!peer) throw new Error(`No live omp instance with pid ${pid}. List them with agent://peers?all`);
 		const sessionFile = peer.sessionFile;

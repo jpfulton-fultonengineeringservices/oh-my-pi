@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -218,5 +219,48 @@ describe("agent:// for agents without a published output", () => {
 		expect(error?.message.split("\n")[0]).toBe("Not found: CodeBuildFolderSrcs");
 		expect(error?.message).toContain("CodeBuildFolderSources");
 		expect(error?.message).not.toContain("Unrelated");
+	});
+
+	it("writes to a remote bridge inbox addressed as host:pid/id and reports the receipt", async () => {
+		const sent: Array<{ to: string; from: string; body: string }> = [];
+		vi.spyOn(mesh, "agentMesh").mockReturnValue({
+			send: async (address: { host?: string; pid: number; id?: string }, from: string, body: string) => {
+				const to = `${address.host}:${address.pid}${address.id ? `/${address.id}` : ""}`;
+				sent.push({ to, from, body });
+				return { to, outcome: "injected" };
+			},
+			label: () => "herald-bridge:0/operator",
+		} as never);
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: null,
+			status: "running",
+		});
+		const result = await new AgentProtocolHandler().write(
+			new URL("agent://herald-bridge:0/operator") as never,
+			"ack: approved",
+			{
+				session: {
+					agentRegistry: registry,
+					getAgentId: () => "Main",
+					settings: Settings.isolated({ "task.crossInstance": true }),
+				} as never,
+			},
+		);
+		expect(sent).toEqual([{ to: "herald-bridge:0/operator", from: "Main", body: "ack: approved" }]);
+		expect(JSON.stringify(result.content)).toContain("Delivered to herald-bridge:0/operator");
+		expect(result.isError).toBe(false);
+	});
+
+	it("refuses to read a remote host:pid transcript instead of reporting it missing", async () => {
+		await expect(
+			InternalUrlRouter.instance().resolve("agent://herald-bridge:0/operator", {
+				sessionFile: rootSessionFile,
+				settings: Settings.isolated({ "task.crossInstance": true }),
+			}),
+		).rejects.toThrow(/messageable.*not readable/);
 	});
 });
