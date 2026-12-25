@@ -126,6 +126,8 @@ export interface SchemeSpec {
 	selectors: SchemeSelectors;
 	/** A trailing `:N` with no path after the authority is a port, not a selector (ssh://host:2222). */
 	portAuthority?: boolean;
+	/** A no-path authority matching this shape ends in a port/pid, not a selector (agent://host:pid). */
+	authorityPort?: RegExp;
 	/** The authority is the first path segment under one root (local://a/b), so a glob may start there; other schemes' authority is an id. */
 	pathAuthority?: true;
 	/** Default immutability of resolved resources; a resource may override it per URL. */

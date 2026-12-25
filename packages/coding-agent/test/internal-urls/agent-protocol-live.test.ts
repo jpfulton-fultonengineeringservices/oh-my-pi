@@ -263,4 +263,36 @@ describe("agent:// for agents without a published output", () => {
 			}),
 		).rejects.toThrow(/messageable.*not readable/);
 	});
+
+	it("keeps agent://host:pid as an authority for write and still peels name selectors", async () => {
+		const sent: Array<{ to: string; from: string; body: string }> = [];
+		vi.spyOn(mesh, "agentMesh").mockReturnValue({
+			send: async (address: { host?: string; pid: number; id?: string }, from: string, body: string) => {
+				const to = `${address.host}:${address.pid}${address.id ? `/${address.id}` : ""}`;
+				sent.push({ to, from, body });
+				return { to, outcome: "injected" };
+			},
+			label: () => "herald-bridge:0",
+		} as never);
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: null,
+			status: "running",
+		});
+		const router = InternalUrlRouter.instance();
+		expect(router.peelWriteSelector("agent://herald-bridge:0", "write")).toBe("agent://herald-bridge:0");
+		expect(router.split("agent://Lines:1-3000")).toEqual({ path: "agent://Lines", sel: "1-3000" });
+		const result = await new AgentProtocolHandler().write(new URL("agent://herald-bridge:0") as never, "ping", {
+			session: {
+				agentRegistry: registry,
+				getAgentId: () => "Main",
+				settings: Settings.isolated({ "task.crossInstance": true }),
+			} as never,
+		});
+		expect(sent).toEqual([{ to: "herald-bridge:0", from: "Main", body: "ping" }]);
+		expect(result.isError).toBe(false);
+	});
 });

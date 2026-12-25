@@ -378,6 +378,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	readonly spec: SchemeSpec = {
 		backing: "file",
 		selectors: "lines",
+		// `agent://<host>:<pid>` carries a host:pid authority, not a line selector.
+		authorityPort: /^(?!\d+$)[A-Za-z0-9._-]+:\d+$/,
 		immutable: true,
 		linkable: true,
 		write: { via: "handler", payload: "verbatim", scope: "coordination", tier: () => "read" },

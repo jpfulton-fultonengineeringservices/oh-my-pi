@@ -152,6 +152,8 @@ export interface InternalUrlSelectorSpec {
 	readonly selectors: "lines" | "none" | "opaque";
 	/** A trailing `:N` with no path after the authority is a port, not a selector (ssh://host:2222). */
 	readonly portAuthority?: boolean;
+	/** A no-path authority matching this shape ends in a port, not a selector (agent://host:pid). */
+	readonly authorityPort?: RegExp;
 }
 
 /**
@@ -169,7 +171,9 @@ export function splitInternalUrlSel(
 	if (spec?.selectors !== "lines") return { path: rawPath };
 	// With no `/path` after the authority, a trailing `:N` is the port
 	// (ssh://host:2222), not a read selector.
-	if (spec.portAuthority && !url.rest.includes("/")) return { path: rawPath };
+	if (!url.rest.includes("/") && (spec.portAuthority || spec.authorityPort?.test(url.rest))) {
+		return { path: rawPath };
+	}
 
 	const schemeEnd = rawPath.length - url.rest.length;
 	rawPath = hoistChunkRaw(rawPath);
