@@ -154,10 +154,10 @@ const unavailableMesh: MeshActions = {
 	// Config pushes stash rather than drop: a factory-time capture (before the
 	// session's wiring lands) survives until bindAgentMesh creates the link and
 	// applies the pending name alias and cross-host config.
-	setName: (name) => {
+	setName: name => {
 		setMeshNameAlias(name);
 	},
-	setCrossHost: (config) => {
+	setCrossHost: config => {
 		setMeshCrossHost(config ?? undefined);
 	},
 	crossHostStatus: () => ({ enabled: false, state: "off", peers: 0 }),
