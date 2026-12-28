@@ -58,6 +58,7 @@ function fakeRoom(caps: Record<string, number>, projectDir: string) {
 		},
 		registerSessionChangeCallback: () => () => {},
 		emitMeshExtensionEvent: () => {},
+		subscribe: () => () => {},
 	} as unknown as AgentSession;
 	const mesh = new AgentMesh(projectDir, session, async () => {
 		markConnectDone();

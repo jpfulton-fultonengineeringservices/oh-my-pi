@@ -28,6 +28,8 @@ export interface MeshSubagent {
 	id: string;
 	status: AgentStatus;
 	sessionFile: string;
+	/** Current model selector (`provider/id`); absent when none is selected. */
+	model?: string;
 }
 
 /** Current registry state advertised by an instance. */
@@ -55,6 +57,8 @@ export interface MeshState {
 	 * Optional: older builds omit it.
 	 */
 	name?: string;
+	/** Current model selector (`provider/id`) of the main agent; absent when none is selected. */
+	model?: string;
 }
 
 /** One instance in the room, as the roster shows it. */
@@ -139,6 +143,15 @@ export function parsePeerAddress(address: string): PeerAddress | undefined {
 export function formatPeerAddress(address: PeerAddress): string {
 	const pid = address.id ? `${address.pid}/${address.id}` : String(address.pid);
 	return address.host ? `${address.host}:${pid}` : pid;
+}
+
+/** Wire form of a session's model: `provider/id` of the selected model, else the persisted resolved selector. */
+export function meshModelSelector(
+	model: { provider: string; id: string } | undefined,
+	resolvedModel?: string,
+): string | undefined {
+	if (model && model.provider !== "" && model.id !== "") return `${model.provider}/${model.id}`;
+	return resolvedModel !== undefined && resolvedModel.length > 0 ? resolvedModel : undefined;
 }
 
 /** NATS relay settings that extend the mesh beyond this machine. */

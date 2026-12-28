@@ -169,6 +169,26 @@ describe("MeshNatsBridge", () => {
 		expect(host.announced[0]?.pid).toBe(4242);
 	});
 
+	test("carries the announced model of the main agent and every subagent through parseState", async () => {
+		const client = new FakeNats();
+		const host = fakeHost();
+		start(host.host, client);
+		await flush();
+		const payload = {
+			host: "otherhost",
+			pid: 4242,
+			...fakeState({
+				model: "litellm/cluster/main-model",
+				agents: [{ id: "0-Explore", status: "idle", sessionFile: "/x/sub.jsonl", model: "openai/gpt-5" }],
+			}),
+		};
+		client.announceQueue.push({ data: encoder.encode(JSON.stringify(payload)), respond: () => true });
+		await flush();
+		expect(host.announced).toHaveLength(1);
+		expect(host.announced[0]?.state.model).toBe("litellm/cluster/main-model");
+		expect(host.announced[0]?.state.agents[0]?.model).toBe("openai/gpt-5");
+	});
+
 	test("ignores an announce echoing this instance", async () => {
 		const client = new FakeNats();
 		const host = fakeHost();

@@ -25,6 +25,7 @@ import {
 	AGENT_MESH_VERSION,
 	formatPeerAddress,
 	lineReader,
+	meshModelSelector,
 } from "./mesh-protocol";
 import type {
 	MeshCrossHostConfig,
@@ -137,6 +138,10 @@ export class AgentMesh {
 			session.sessionManager.onSessionNameChanged(() => this.#schedulePublish()),
 			session.sessionManager.onLocationChanged(() => this.#schedulePublish()),
 			session.registerSessionChangeCallback(() => this.#schedulePublish()),
+			// A `/model` switch changes the announced selector; republish immediately.
+			session.subscribe(event => {
+				if (event.type === "model_changed") this.#schedulePublish();
+			}),
 		];
 		this.#rejoin();
 	}
@@ -475,6 +480,7 @@ export class AgentMesh {
 		if (project === undefined) return undefined;
 		const registry = AgentRegistry.global();
 		const main = registry.get(MAIN_AGENT_ID);
+		const mainModel = meshModelSelector(this.#session.model ?? main?.session?.model, main?.history?.resolvedModel);
 		const sessionManager = this.#session.sessionManager;
 		// The live session, not the registry ref: `/resume`, `/new` and `/move` repoint it without re-registering.
 		const sessionFile = sessionManager.getSessionFile() ?? null;
@@ -482,7 +488,13 @@ export class AgentMesh {
 		if (sessionFile) {
 			for (const ref of registry.list()) {
 				if (ref.kind === "sub" && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) {
-					agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
+					const agentModel = meshModelSelector(ref.session?.model, ref.history?.resolvedModel);
+					agents.push({
+						id: ref.id,
+						status: ref.status,
+						sessionFile: ref.sessionFile,
+						...(agentModel ? { model: agentModel } : {}),
+					});
 				}
 			}
 		}
@@ -498,6 +510,7 @@ export class AgentMesh {
 			lastActivity: main?.lastActivity,
 			agents,
 			title: sessionManager.getSessionName(),
+			...(mainModel ? { model: mainModel } : {}),
 			...(name ? { name } : {}),
 		};
 	}

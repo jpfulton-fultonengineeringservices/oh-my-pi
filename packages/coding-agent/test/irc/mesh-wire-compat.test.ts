@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { DaemonClient, DaemonTunnel } from "../../src/daemon/protocol";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentMesh } from "../../src/irc/mesh-link";
+import { meshModelSelector } from "../../src/irc/mesh-protocol";
 import type { NatsClientLike, NatsMsgLike } from "../../src/irc/mesh-nats";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
@@ -52,6 +53,8 @@ function fakeRoom(caps: Record<string, number>, projectDir: string) {
 		},
 		registerSessionChangeCallback: () => () => {},
 		emitMeshExtensionEvent: () => {},
+		subscribe: () => () => {},
+		model: { provider: "litellm", id: "cluster/wire-model" },
 	} as unknown as AgentSession;
 	const mesh = new AgentMesh(projectDir, session, async () => {
 		markConnectDone();
@@ -166,6 +169,26 @@ async function waitForPeer(room: FakeRoom, check: () => boolean) {
 	throw new Error("peer never appeared in the roster");
 }
 
+describe("meshModelSelector", () => {
+	test("prefers the live model selector", () => {
+		expect(meshModelSelector({ provider: "litellm", id: "a/b" })).toBe("litellm/a/b");
+		expect(meshModelSelector({ provider: "litellm", id: "a/b" }, "openai/fallback")).toBe("litellm/a/b");
+	});
+
+	test("falls back to the persisted resolved selector", () => {
+		expect(meshModelSelector(undefined, "openai/gpt-5")).toBe("openai/gpt-5");
+		expect(meshModelSelector({ provider: "", id: "x" }, "openai/gpt-5")).toBe("openai/gpt-5");
+		expect(meshModelSelector({ provider: "litellm", id: "" }, "openai/gpt-5")).toBe("openai/gpt-5");
+	});
+
+	test("yields undefined without anything selectable", () => {
+		expect(meshModelSelector(undefined)).toBeUndefined();
+		expect(meshModelSelector(undefined, "")).toBeUndefined();
+		expect(meshModelSelector(undefined, undefined)).toBeUndefined();
+		expect(meshModelSelector({ provider: "", id: "" })).toBeUndefined();
+	});
+});
+
 describe("agent mesh v3/v4 wire compatibility", () => {
 	let dir: string;
 	const rooms: AgentMesh[] = [];
@@ -201,6 +224,7 @@ describe("agent mesh v3/v4 wire compatibility", () => {
 		const state = parsedMessages(room).find(message => message.t === "state");
 		expect(state?.state.project).toBe(room.mesh.project);
 		expect(state?.state.sessionFile).toBeNull();
+		expect(state?.state.model).toBe("litellm/cluster/wire-model");
 	});
 
 	test("send omits priority when unset and carries it when set", async () => {

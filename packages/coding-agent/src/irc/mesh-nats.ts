@@ -111,6 +111,7 @@ function parseState(payload: Record<string, unknown>) {
 		agents: payload.agents as MeshState["agents"],
 		...(typeof payload.title === "string" ? { title: payload.title } : {}),
 		...(typeof payload.name === "string" ? { name: payload.name } : {}),
+		...(typeof payload.model === "string" ? { model: payload.model } : {}),
 	};
 }
 
