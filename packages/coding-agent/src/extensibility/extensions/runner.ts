@@ -1059,6 +1059,7 @@ export class ExtensionRunner {
 			await actions.setActiveTools(toolNames);
 		};
 		this.runtime.getCommands = actions.getCommands;
+		this.runtime.runSlashCommand = actions.runSlashCommand;
 		this.runtime.setModel = actions.setModel;
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;

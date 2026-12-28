@@ -173,6 +173,8 @@ import type { MeshCrossHostConfig, MeshCrossHostStatus } from "../../irc/mesh-pr
 import type { SessionControlContext } from "../session-handler-types";
 import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
+import type { ExtensionSlashCommandResult } from "../../slash-commands/extension-run";
+export type { ExtensionSlashCommandResult };
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
 export type { Theme };
@@ -2623,6 +2625,13 @@ export interface ExtensionAPI {
 	/** Get available slash commands in the current session. */
 	getCommands(): SlashCommandInfo[];
 
+	/**
+	 * Execute one slash command on the session (headless builtins only;
+	 * TUI-only commands report unavailability). Captured handler output is
+	 * returned instead of being emitted to a host surface.
+	 */
+	runSlashCommand(text: string): Promise<ExtensionSlashCommandResult>;
+
 	/** Set the current model. Returns false if no API key available. */
 	setModel(model: Model): Promise<boolean>;
 
@@ -2882,6 +2891,9 @@ export type GetAllToolsHandler = () => ToolInfo[];
 
 export type GetCommandsHandler = () => SlashCommandInfo[];
 
+/** Handler for {@link ExtensionAPI.runSlashCommand}. */
+export type RunSlashCommandHandler = (text: string) => Promise<ExtensionSlashCommandResult>;
+
 export type SetActiveToolsHandler = (toolNames: string[]) => Promise<void>;
 
 export type SetModelHandler = (model: Model) => Promise<boolean>;
@@ -2945,6 +2957,7 @@ export interface ExtensionActions {
 	getAllTools: GetAllToolsHandler;
 	setActiveTools: SetActiveToolsHandler;
 	getCommands: GetCommandsHandler;
+	runSlashCommand: RunSlashCommandHandler;
 	setModel: SetModelHandler;
 	getThinkingLevel: GetThinkingLevelHandler;
 	setThinkingLevel: SetThinkingLevelHandler;

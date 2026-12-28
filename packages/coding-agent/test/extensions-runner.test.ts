@@ -92,6 +92,7 @@ const actions = (overrides: Partial<ExtensionActions> = {}): ExtensionActions =>
 	getAllTools: () => [],
 	setActiveTools: async () => {},
 	getCommands: () => [],
+	runSlashCommand: async () => ({ ok: false, output: "", error: "not wired in this fixture" }),
 	setModel: async () => false,
 	getThinkingLevel: () => undefined,
 	setThinkingLevel: () => {},

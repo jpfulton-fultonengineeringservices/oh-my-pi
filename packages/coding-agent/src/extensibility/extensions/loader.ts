@@ -49,6 +49,7 @@ import type {
 	Extension,
 	ExtensionAPI,
 	ExtensionContext,
+	ExtensionSlashCommandResult,
 	ExtensionFactory,
 	ExtensionRuntime as IExtensionRuntime,
 	LoadExtensionsResult,
@@ -175,6 +176,10 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 
 	getCommands(): never {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	runSlashCommand(_text: string): Promise<ExtensionSlashCommandResult> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
@@ -444,6 +449,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	getCommands() {
 		return this.runtime.getCommands();
+	}
+
+	runSlashCommand(text: string) {
+		return this.runtime.runSlashCommand(text);
 	}
 
 	setModel(model: Model): Promise<boolean> {

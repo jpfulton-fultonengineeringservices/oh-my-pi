@@ -43,6 +43,7 @@ import type {
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
+import { runExtensionSlashCommand } from "../../slash-commands/extension-run";
 import { createMeshApi } from "../../irc/mesh-api";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
@@ -411,6 +412,7 @@ export class ExtensionUiController {
 			getServiceTiers: () => session.serviceTierByFamily,
 			setServiceTier: (family, tier) => session.setServiceTierFamily(family, tier),
 			getCommands: () => getSessionSlashCommands(session),
+			runSlashCommand: text => runExtensionSlashCommand(session, text),
 			getSessionName: () => sessionManager.getSessionName(),
 			setSessionName: async name => {
 				await sessionManager.setSessionName(name, "user");
