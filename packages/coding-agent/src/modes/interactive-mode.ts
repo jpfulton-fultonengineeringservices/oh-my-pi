@@ -4270,6 +4270,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			observers: this.#observerRegistry,
 			rootSessionFile,
 			mainSessionManager: this.sessionManager,
+			advisorSamples: this.session.getAdvisorRouteSamples(),
 			includeSamples: options?.includeSamples,
 		});
 	}

@@ -129,6 +129,7 @@ import {
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
+import { routeSampleFromMessage, type SessionRouteSample } from "./route-stats";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import { formatSessionHistoryMarkdown } from "./session-history-format";
@@ -642,6 +643,8 @@ export class SessionAdvisors {
 	#advisorStatuses = new Map<string, { name: string; status: AdvisorRuntimeStatus; unavailableModel?: string }>();
 	#advisorProviderSessionIds = new Map<string, string>();
 	#advisorCosts = new Map<string, number>();
+	/** Route samples of advisor turns completed in this session, for live host route stats. */
+	#advisorRouteSamples: SessionRouteSample[] = [];
 	/**
 	 * Slugs whose recorded spend ran on a subscription model. Kept in
 	 * lockstep with {@link #advisorCosts} so {@link isUsingSubscription} can
@@ -921,6 +924,7 @@ export class SessionAdvisors {
 	clearCost(): void {
 		this.#advisorCosts.clear();
 		this.#advisorSubscriptionSlugs.clear();
+		this.#advisorRouteSamples = [];
 	}
 
 	/**
@@ -931,6 +935,7 @@ export class SessionAdvisors {
 	restoreCost(costs: ReadonlyMap<string, number>, providersBySlug?: ReadonlyMap<string, ReadonlySet<string>>): void {
 		this.#advisorCosts = new Map(costs);
 		this.#advisorSubscriptionSlugs = this.#deriveSubscriptionSlugs(costs, providersBySlug);
+		this.#advisorRouteSamples = [];
 	}
 
 	/**
@@ -2143,6 +2148,8 @@ export class SessionAdvisors {
 	#recordAdvisorCost(advisor: ActiveAdvisor, message: AssistantMessage): void {
 		const cost = message.usage.cost.total;
 		this.#advisorCosts.set(advisor.slug, (this.#advisorCosts.get(advisor.slug) ?? 0) + cost);
+		const sample = routeSampleFromMessage(message);
+		if (sample) this.#advisorRouteSamples.push(sample);
 		// Capture credential attribution now so subscription spend survives
 		// the advisor runtime being torn down (#10131).
 		if (cost > 0 && Number.isFinite(cost) && this.#host.modelRegistry.isUsingSubscription(advisor.model)) {
@@ -3285,6 +3292,11 @@ export class SessionAdvisors {
 		let cost = 0;
 		for (const advisorCost of this.#advisorCosts.values()) cost += advisorCost;
 		return cost;
+	}
+
+	/** Return route samples of advisor turns completed in this session. */
+	getAdvisorRouteSamples(): readonly SessionRouteSample[] {
+		return this.#advisorRouteSamples;
 	}
 	/**
 	 * Whether advisor spend should be attributed to a subscription plan.

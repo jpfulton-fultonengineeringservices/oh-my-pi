@@ -424,9 +424,10 @@ export function getSessionRouteStats(args: {
 		getSessionFile(): string | undefined;
 		getRouteSamples(): readonly SessionRouteSample[];
 	};
+	advisorSamples?: readonly SessionRouteSample[];
 	includeSamples?: boolean;
 }): SessionRouteStats {
-	const { refs, observers, rootSessionFile, mainSessionManager, includeSamples } = args;
+	const { refs, observers, rootSessionFile, mainSessionManager, advisorSamples, includeSamples } = args;
 	const samples: RouteRequestSample[] = [];
 	let complete = true;
 	const seenSessionFiles = new Set<string>();
@@ -434,9 +435,20 @@ export function getSessionRouteStats(args: {
 	const rootSessionFileResolved = mainSessionManager.getSessionFile();
 	if (rootSessionFileResolved) seenSessionFiles.add(rootSessionFileResolved);
 	if (rootSessionFile) seenSessionFiles.add(rootSessionFile);
+	const seenSampleKeys = new Set<string>();
+	const pushSample = (sample: RouteRequestSample): void => {
+		const key = `${sample.kind}|${sample.t}|${sample.route}|${sample.outputTokens}`;
+		if (seenSampleKeys.has(key)) return;
+		seenSampleKeys.add(key);
+		samples.push(sample);
+	};
 
 	for (const sample of mainSessionManager.getRouteSamples()) {
-		samples.push({ ...sample, kind: "main" });
+		pushSample({ ...sample, kind: "main" });
+	}
+
+	for (const sample of advisorSamples ?? []) {
+		pushSample({ ...sample, kind: "advisor" });
 	}
 
 	for (const ref of refs) {
@@ -452,7 +464,7 @@ export function getSessionRouteStats(args: {
 		const kind: RouteKind = ref.kind === "advisor" ? "advisor" : "subagent";
 		const liveSamples = ref.session?.sessionManager?.getRouteSamples?.();
 		if (liveSamples) {
-			for (const sample of liveSamples) samples.push({ ...sample, kind });
+			for (const sample of liveSamples) pushSample({ ...sample, kind });
 			continue;
 		}
 		if (!ref.sessionFile) {
@@ -464,7 +476,7 @@ export function getSessionRouteStats(args: {
 			complete = false;
 			continue;
 		}
-		for (const sample of persisted) samples.push({ ...sample, kind });
+		for (const sample of persisted) pushSample({ ...sample, kind });
 	}
 
 	const advisorIds = new Set<string>();
@@ -479,7 +491,7 @@ export function getSessionRouteStats(args: {
 		advisorIds.add(ref.id);
 		const liveSamples = ref.session?.sessionManager?.getRouteSamples?.();
 		if (liveSamples) {
-			for (const sample of liveSamples) samples.push({ ...sample, kind: "advisor" });
+			for (const sample of liveSamples) pushSample({ ...sample, kind: "advisor" });
 			continue;
 		}
 		if (!ref.sessionFile) {
@@ -491,7 +503,7 @@ export function getSessionRouteStats(args: {
 			complete = false;
 			continue;
 		}
-		for (const sample of persisted) samples.push({ ...sample, kind: "advisor" });
+		for (const sample of persisted) pushSample({ ...sample, kind: "advisor" });
 	}
 
 	const aggregate = aggregateRouteSamples(samples);

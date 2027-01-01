@@ -2,6 +2,7 @@
  * Per-request model-route telemetry: pure sample extraction and descriptive
  * statistics over a session's assistant turns. No I/O lives here.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SessionEntry } from "./session-entries";
 
 /** Which part of the session tree produced a request sample. */
@@ -152,9 +153,7 @@ function finiteField(value: unknown): number | undefined {
  * `message` entries with `role: "assistant"`; auxiliary `model_usage` entries
  * and malformed/legacy usage records yield `undefined`.
  */
-export function routeSampleFromEntry(entry: SessionEntry): SessionRouteSample | undefined {
-	if (entry.type !== "message") return undefined;
-	const message = entry.message;
+export function routeSampleFromMessage(message: AgentMessage): SessionRouteSample | undefined {
 	if (message.role !== "assistant") return undefined;
 	const { provider, model } = message;
 	if (!provider || !model) return undefined;
@@ -184,6 +183,12 @@ export function routeSampleFromEntry(entry: SessionEntry): SessionRouteSample | 
 	if (servedModel) sample.servedModel = servedModel;
 	if (durationMs !== undefined) sample.durationMs = durationMs;
 	return sample;
+}
+
+/** Extracts route sample for one session entry; non-message entries yield `undefined`. */
+export function routeSampleFromEntry(entry: SessionEntry): SessionRouteSample | undefined {
+	if (entry.type !== "message") return undefined;
+	return routeSampleFromMessage(entry.message);
 }
 
 /** Kindless route samples for every counted assistant turn in `entries`. */

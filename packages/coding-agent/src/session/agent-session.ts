@@ -657,6 +657,7 @@ import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
+import type { SessionRouteSample } from "./route-stats";
 import type { AiuTotals } from "./aiu-billing";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
@@ -19927,6 +19928,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Return cumulative cost recorded for the current session's advisor activity. */
 	getAdvisorCost(): number {
 		return this.#advisors.getAdvisorCost();
+	}
+
+	/** Return route samples of advisor turns completed in this session. */
+	getAdvisorRouteSamples(): readonly SessionRouteSample[] {
+		return this.#advisors.getAdvisorRouteSamples();
 	}
 
 	/**

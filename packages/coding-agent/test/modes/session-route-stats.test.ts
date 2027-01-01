@@ -221,4 +221,35 @@ describe("getSessionRouteStats", () => {
 		expect(stats.complete).toBe(false);
 		expect(stats.routes.find(r => r.route === "litellm/cluster/readable")?.requests).toBe(1);
 	});
+
+	it("counts live advisor samples and dedupes them against a persisted advisor ref", () => {
+		const rootFile = tempRoot();
+		const artifactsDir = rootFile.slice(0, -".jsonl".length);
+		const advisorFile = path.join(artifactsDir, "__advisor.jsonl");
+		writeChildTranscript(advisorFile, "litellm", "auto/chat-economy", 120, 0.07);
+		const liveAdvisorSample = sample({
+			t: 2_000,
+			route: "litellm/auto/chat-economy",
+			outputTokens: 120,
+			cost: 0.07,
+			durationMs: 1_000,
+			tokPerSec: 120,
+		});
+		const stats = getSessionRouteStats({
+			refs: [
+				ref(`${MAIN_AGENT_ID}/advisor`, { parentId: MAIN_AGENT_ID, kind: "advisor", sessionFile: advisorFile }),
+			],
+			observers: new SessionObserverRegistry(),
+			rootSessionFile: rootFile,
+			mainSessionManager: mainManager([], rootFile),
+			advisorSamples: [liveAdvisorSample],
+			includeSamples: true,
+		});
+		expect(stats.complete).toBe(true);
+		expect(stats.requests).toBe(1);
+		expect(stats.routes).toHaveLength(1);
+		expect(stats.routes[0].route).toBe("litellm/auto/chat-economy");
+		expect(stats.routes[0].byKind).toEqual([{ kind: "advisor", requests: 1, totalCost: 0.07 }]);
+		expect(stats.samples?.filter(s => s.kind === "advisor")).toHaveLength(1);
+	});
 });
