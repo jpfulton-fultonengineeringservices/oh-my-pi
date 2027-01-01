@@ -159,6 +159,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+			reloadAdvisors: () => session.reloadAdvisorConfigs(),
 		},
 		// ExtensionCommandContextActions — commands invokable via prompt("/command")
 		{

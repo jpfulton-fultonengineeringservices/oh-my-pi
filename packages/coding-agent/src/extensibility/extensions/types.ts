@@ -1087,6 +1087,13 @@ export interface ExtensionContext {
 	 */
 	getSessionRouteStats?(options?: { includeSamples?: boolean }): SessionRouteStats | undefined;
 	/**
+	 * Re-read `WATCHDOG.yml` advisor configs and rebuild live advisor runtimes in
+	 * place — the `/advisor configure` save path, exposed so extensions can flip a
+	 * managed roster entry without a restart. Optional: absent on hosts that do
+	 * not wire it.
+	 */
+	reloadAdvisors?(): Promise<{ count: number; warnings: string[] }>;
+	/**
 	 * Cancel a running async job this session owns (an id from {@link getAsyncJobSnapshot}), as `/jobs kill <id>`
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
@@ -2995,6 +3002,7 @@ export interface ExtensionContextActions {
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 	getSessionTreeUsage?: () => SessionTreeUsage | undefined;
 	getSessionRouteStats?: (options?: { includeSamples?: boolean }) => SessionRouteStats | undefined;
+	reloadAdvisors?: () => Promise<{ count: number; warnings: string[] }>;
 }
 
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). */

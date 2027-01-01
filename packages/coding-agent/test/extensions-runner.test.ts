@@ -366,6 +366,19 @@ describe("ExtensionRunner", () => {
 		expect(compact).toHaveBeenCalledWith("preserve current task");
 	});
 
+	it("exposes a wired advisor roster reload on extension contexts", async () => {
+		const wiredOff = bareRunner();
+		init(wiredOff, { context: { reloadAdvisors: undefined } });
+		expect(wiredOff.createContext().reloadAdvisors).toBeUndefined();
+
+		const reloadAdvisors = vi.fn(async () => ({ count: 2, warnings: [] }));
+		const wiredOn = bareRunner();
+		init(wiredOn, { context: { reloadAdvisors } });
+		const result = await wiredOn.createContext().reloadAdvisors?.();
+		expect(result).toEqual({ count: 2, warnings: [] });
+		expect(reloadAdvisors).toHaveBeenCalledTimes(1);
+	});
+
 	it("does not abort a session_start handler that registers an autocomplete provider without UI", async () => {
 		// The registration runs first inside the try/catch guarding the whole init routine, as pi extensions do.
 		const { runner, loaded, errors } = await setup({

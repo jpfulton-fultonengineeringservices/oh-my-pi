@@ -440,6 +440,7 @@ export class ExtensionUiController {
 			startLive: options => this.ctx.startRemoteLive(options),
 			getSessionTreeUsage: () => this.ctx.getSessionTreeUsage?.(),
 			getSessionRouteStats: options => this.ctx.getSessionRouteStats?.(options),
+			reloadAdvisors: () => session.reloadAdvisorConfigs(),
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => session.getContextUsage(),
